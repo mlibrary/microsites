@@ -211,7 +211,7 @@ class SiteOrigin_Widgets_Testimonials_Widget extends SiteOrigin_Widget {
 						'fields' => array(
 							'testimonial_background' => array(
 								'type' => 'color',
-								'label' => __( 'Widget background', 'so-widgets-bundle' ),
+								'label' => __( 'Testimonial background', 'so-widgets-bundle' ),
 							),
 							'text_background' => array(
 								'type' => 'color',
@@ -220,8 +220,16 @@ class SiteOrigin_Widgets_Testimonials_Widget extends SiteOrigin_Widget {
 							),
 							'text_color' => array(
 								'type' => 'color',
-								'label' => __( 'Text color', 'so-widgets-bundle' ),
+								'label' => __( 'Text', 'so-widgets-bundle' ),
 								'default' => '#444444',
+							),
+							'name_color' => array(
+								'type' => 'color',
+								'label' => __( 'Name', 'so-widgets-bundle' ),
+							),
+							'location_color' => array(
+								'type' => 'color',
+								'label' => __( 'Location', 'so-widgets-bundle' ),
 							),
 						),
 					),
@@ -280,26 +288,42 @@ class SiteOrigin_Widgets_Testimonials_Widget extends SiteOrigin_Widget {
 			return array();
 		}
 
-		return array(
-			'image_size' => (int) $instance['design']['image']['image_size'] . 'px',
-			'testimonial_size' => round( 100 / $instance['settings']['per_line'], 4 ) . '%',
-			'testimonial_padding' => (int) $instance['design']['padding'] . 'px',
-			'testimonial_background' => $instance['design']['colors']['testimonial_background'],
+		// Per row counts are integer sliders with a minimum of 1; a missing
+		// value must not divide by zero.
+		$per_line = max( 1, (int) ( $instance['settings']['per_line'] ?? 1 ) );
+		$tablet_per_line = max( 1, (int) ( $instance['settings']['responsive']['tablet']['per_line'] ?? 1 ) );
+		$mobile_per_line = max( 1, (int) ( $instance['settings']['responsive']['mobile']['per_line'] ?? 1 ) );
+
+		$vars = array(
+			'image_size' => (int) ( $instance['design']['image']['image_size'] ?? 0 ) . 'px',
+			'testimonial_size' => round( 100 / $per_line, 4 ) . '%',
+			'testimonial_padding' => (int) ( $instance['design']['padding'] ?? 0 ) . 'px',
+			'testimonial_background' => $instance['design']['colors']['testimonial_background'] ?? '',
 			'equalize_testimonial_height' => ! empty( $instance['design']['equalize_testimonial_height'] ) ? 'true' : 'false',
 
 			// The text block.
-			'text_border_radius' => (int) $instance['design']['border_radius'] . 'px',
-			'text_background' => $instance['design']['colors']['text_background'],
-			'text_color' => $instance['design']['colors']['text_color'],
+			'text_border_radius' => (int) ( $instance['design']['border_radius'] ?? 0 ) . 'px',
+			'text_background' => $instance['design']['colors']['text_background'] ?? '',
+			'text_color' => $instance['design']['colors']['text_color'] ?? '',
 
 			// All the responsive sizes.
-			'tablet_testimonial_size' => round( 100 / $instance['settings']['responsive']['tablet']['per_line'], 4 ) . '%',
-			'tablet_image_size' => (int) $instance['settings']['responsive']['tablet']['image_size'] . 'px',
-			'tablet_width' => (int) $instance['settings']['responsive']['tablet']['width'] . 'px',
-			'mobile_testimonial_size' => round( 100 / $instance['settings']['responsive']['mobile']['per_line'], 4 ) . '%',
-			'mobile_image_size' => (int) $instance['settings']['responsive']['mobile']['image_size'] . 'px',
-			'mobile_width' => (int) $instance['settings']['responsive']['mobile']['width'] . 'px',
+			'tablet_testimonial_size' => round( 100 / $tablet_per_line, 4 ) . '%',
+			'tablet_image_size' => (int) ( $instance['settings']['responsive']['tablet']['image_size'] ?? 0 ) . 'px',
+			'tablet_width' => (int) ( $instance['settings']['responsive']['tablet']['width'] ?? 0 ) . 'px',
+			'mobile_testimonial_size' => round( 100 / $mobile_per_line, 4 ) . '%',
+			'mobile_image_size' => (int) ( $instance['settings']['responsive']['mobile']['image_size'] ?? 0 ) . 'px',
+			'mobile_width' => (int) ( $instance['settings']['responsive']['mobile']['width'] ?? 0 ) . 'px',
 		);
+
+		// Name and Location colors are passed only when set, so a widget that
+		// sets neither keeps its variables and style hash.
+		foreach ( array( 'name_color', 'location_color' ) as $color ) {
+			if ( ! empty( $instance['design']['colors'][ $color ] ) ) {
+				$vars[ $color ] = $instance['design']['colors'][ $color ];
+			}
+		}
+
+		return $vars;
 	}
 
 	public function get_template_variables( $instance, $args ) {
@@ -340,15 +364,9 @@ class SiteOrigin_Widgets_Testimonials_Widget extends SiteOrigin_Widget {
 		}
 
 		return array(
-			sprintf(
-				__( 'Get more testimonial font customization options with %sSiteOrigin Premium%s', 'so-widgets-bundle' ),
-				'<a href="https://siteorigin.com/downloads/premium/?featured_addon=plugin/testimonial" target="_blank" rel="noopener noreferrer">',
-				'</a>'
-			),
-			sprintf(
-				__( 'Use Google Fonts right inside the Testimonials Widget with %sSiteOrigin Premium%s', 'so-widgets-bundle' ),
-				'<a href="https://siteorigin.com/downloads/premium/?featured_addon=plugin/web-font-selector" target="_blank" rel="noopener noreferrer">',
-				'</a>'
+			$this->premium_teaser(
+				__( 'Choose Google Fonts and font sizes for testimonial titles, names, locations and text with %sSiteOrigin Premium%s', 'so-widgets-bundle' ),
+				'plugin/testimonial'
 			),
 		);
 	}

@@ -1,10 +1,24 @@
 <?php
 
+require_once __DIR__ . '/widget-block-untrusted.php';
+
 class SiteOrigin_Widgets_Bundle_Widget_Block {
 	public $widgetAnchor;
 	public $widgetBlocks = array();
 	public $hasMigrationConsent = false;
 	private $so_widgets = array();
+
+	/**
+	 * Context for a write of untrusted widget data, or null for a normal save.
+	 *
+	 * When set, it is array( 'stored' => array, 'supplied' => array[] ): the
+	 * stored instance before the write, and the paths of every field the
+	 * caller supplied. Only sanitize_widget_block_untrusted() sets it. It is
+	 * private with no filter and no setter, so other code cannot change it.
+	 *
+	 * @var array|null
+	 */
+	private $untrusted_write = null;
 
 	/**
 	 * Get the singleton instance
@@ -33,12 +47,24 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 	}
 
 	/**
+	 * The post types whose REST saves have their widget blocks rebuilt, each
+	 * with whether a block that cannot be rendered rejects the save.
+	 *
+	 * @var array<string, bool>
+	 */
+	private $rest_post_types = array();
+
+	/**
 	 * Setup REST API validation for SiteOrigin widgets.
 	 *
-	 * This method sets up server-side validation for SiteOrigin widgets
-	 * in the REST API. It retrieves all public post types and adds a
-	 * REST API pre-insert action for each post type to perform
-	 * server-side validation.
+	 * A REST save of a widget block has its stored markup built here, from
+	 * the block's data, so the editor never has to supply it.
+	 *
+	 * Public post types are strict: a block that cannot be rendered rejects
+	 * the save. Every other post type the block editor can save content into
+	 * (templates, template parts, synced patterns and private types of that
+	 * kind) is lenient: the save always goes through. So is any post type
+	 * registered after this runs.
 	 *
 	 * @return void
 	 */
@@ -49,8 +75,58 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 		}
 
 		foreach ( $post_types as $post_type ) {
-			add_action( 'rest_pre_insert_' . $post_type, array( $this, 'server_side_validation' ), 10, 2 );
+			$this->add_rest_validation( $post_type, true );
+		}
+
+		foreach ( get_post_types( array( 'show_in_rest' => true ), 'names' ) as $post_type ) {
+			if ( post_type_supports( $post_type, 'editor' ) ) {
+				$this->add_rest_validation( $post_type, false );
+			}
+		}
+
+		add_action( 'registered_post_type', array( $this, 'add_rest_validation_for_registered_post_type' ), 10, 2 );
+	}
+
+	/**
+	 * Hook the REST save of one post type, once.
+	 *
+	 * @param string $post_type The post type.
+	 * @param bool   $strict Whether a block that cannot be rendered rejects the save.
+	 *
+	 * @return void
+	 */
+	private function add_rest_validation( $post_type, $strict ) {
+		if ( isset( $this->rest_post_types[ $post_type ] ) ) {
+			return;
+		}
+
+		$this->rest_post_types[ $post_type ] = (bool) $strict;
+
+		add_action( 'rest_pre_insert_' . $post_type, array( $this, 'server_side_validation' ), 10, 2 );
+
+		// Page Builder data only stands in for the content of public post types.
+		if ( $strict ) {
 			add_action( 'rest_after_insert_' . $post_type, array( $this, 'clear_panels_data_for_widget_blocks' ), 10, 3 );
+		}
+	}
+
+	/**
+	 * Hook the REST save of a post type registered after setup, leniently.
+	 *
+	 * @param string       $post_type The post type.
+	 * @param WP_Post_Type $post_type_object Its registration.
+	 *
+	 * @return void
+	 */
+	public function add_rest_validation_for_registered_post_type( $post_type, $post_type_object ) {
+		if (
+			! empty( $post_type_object->public ) ||
+			(
+				! empty( $post_type_object->show_in_rest ) &&
+				post_type_supports( $post_type, 'editor' )
+			)
+		) {
+			$this->add_rest_validation( $post_type, false );
 		}
 	}
 
@@ -368,7 +444,7 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 
 		if (
 			empty( $current_screen ) ||
-			! in_array( $current_screen->base, array( 'post', 'site-editor', 'widgets' ) )
+			! in_array( $current_screen->base, array( 'post', 'site-editor', 'widgets', 'customize' ) )
 		) {
 			return;
 		}
@@ -668,77 +744,120 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 			return $class_names;
 		};
 
+		$had_render_flag = ! empty( $GLOBALS['SITEORIGIN_WIDGET_BLOCK_RENDER'] );
 		$GLOBALS['SITEORIGIN_WIDGET_BLOCK_RENDER'] = true;
-		$instance = $block_content['widgetData'];
+		// Stored data that is not a set of values is rendered as no values.
+		$instance = isset( $block_content['widgetData'] ) && is_array( $block_content['widgetData'] ) ? $block_content['widgetData'] : array();
 		add_filter( 'siteorigin_widgets_wrapper_classes_' . $widget->id_base, $add_custom_class_name );
 
-		ob_start();
+		// The render flag skips render time sanitization of stored values, so it
+		// must never outlive this render — clean it up even if a widget throws,
+		// along with every other resource this render acquires. Track the anchor
+		// filter and prior anchor so a nested render of the same widget does not
+		// tear down an outer render's wrapper id.
+		$ob_level            = ob_get_level();
+		$anchor_filter_added = false;
+		$prev_widget_anchor  = $this->widgetAnchor;
+		try {
+			ob_start();
 
-		$always_render_widget_list = array(
-			'SiteOrigin_Widget_PostCarousel_Widget',
-			'SiteOrigin_Widgets_ContactForm_Widget',
-			'SiteOrigin_Widget_Blog_Widget',
-		);
+			$always_render_widget_list = array(
+				'SiteOrigin_Widget_PostCarousel_Widget',
+				'SiteOrigin_Widgets_ContactForm_Widget',
+				'SiteOrigin_Widget_Blog_Widget',
+			);
 
-		/*
-		* Generate widget markup if:
-		* - No pre-generated widgetMarkup exists.
-		* - widgetMarkup contains "No widget preview available".
-		* - POST data exists (widget settings likely changed).
-		* - Widget is in always_render_widget_list.
-		* - Widget excluded via siteorigin_widgets_block_exclude_widget filter.
-		* - Active WPML translation exists.
-		*/
-		if (
-			(
-				empty( $block_content['widgetMarkup'] ) ||
-				// Does widgetMarkup contain the string No widget preview available?
-				strpos( $block_content['widgetMarkup'], __( 'No widget preview available.', 'so-widgets-bundle' ) ) !== false
-			) ||
-			! empty( $_POST ) ||
-			in_array( $block_content['widgetClass'], $always_render_widget_list ) ||
-			apply_filters( 'siteorigin_widgets_block_exclude_widget', false, $block_content['widgetClass'], $instance ) ||
-			$this->wpml_render_check()
-		) {
-			// Add anchor to widget wrapper.
-			if ( ! empty( $block_content['anchor'] ) ) {
-				$this->widgetAnchor = $block_content['anchor'];
-				add_filter( 'siteorigin_widgets_wrapper_id_' . $widget->id_base, array( $this, 'add_widget_id' ), 10, 3 );
-			}
+			/*
+			* Generate widget markup if:
+			* - No pre-generated widgetMarkup exists.
+			* - widgetMarkup contains "No widget preview available".
+			* - POST data exists (widget settings likely changed).
+			* - Widget is in always_render_widget_list.
+			* - Widget excluded via siteorigin_widgets_block_exclude_widget filter.
+			* - Active WPML translation exists.
+			*/
+			$must_render = ! empty( $_POST ) ||
+				in_array( $block_content['widgetClass'], $always_render_widget_list ) ||
+				apply_filters( 'siteorigin_widgets_block_exclude_widget', false, $block_content['widgetClass'], $instance ) ||
+				$this->wpml_render_check();
 
-			/* @var $widget SiteOrigin_Widget */
-			$instance = $widget->update( $instance, $instance );
-			$widget->widget( array(
-				'before_widget' => '',
-				'after_widget' => '',
-				'before_title' => '<h3 class="widget-title">',
-				'after_title' => '</h3>',
-			), $instance );
+			if (
+				(
+					empty( $block_content['widgetMarkup'] ) ||
+					// Does widgetMarkup contain the string No widget preview available?
+					strpos( $block_content['widgetMarkup'], __( 'No widget preview available.', 'so-widgets-bundle' ) ) !== false
+				) ||
+				$must_render
+			) {
+				// Add anchor to widget wrapper.
+				if ( ! empty( $block_content['anchor'] ) ) {
+					$this->widgetAnchor = $block_content['anchor'];
+					add_filter( 'siteorigin_widgets_wrapper_id_' . $widget->id_base, array( $this, 'add_widget_id' ), 10, 3 );
+					$anchor_filter_added = true;
+				}
 
-			if ( ! empty( $block_content['anchor'] ) ) {
-				remove_filter( 'siteorigin_widgets_wrapper_id_' . $widget->id_base, array( $this, 'add_widget_id' ), 10 );
-			}
-		} else {
-			$widget->generate_and_enqueue_instance_styles( $instance );
-			$widget->enqueue_frontend_scripts( $instance );
+				// A block edited in a widget area renders here, as nothing rebuilds
+				// its markup. Keep the plain title its cached markup printed.
+				$plain_title = ! $must_render &&
+					! empty( $instance['_sow_plain_title'] ) &&
+					doing_filter( 'widget_block_content' );
+				unset( $instance['_sow_plain_title'] );
 
-			// Check if this widget uses any icons that need to be enqueued.
-			if ( ! empty( $block_content['widgetIcons'] ) ) {
-				$widget_icon_families = apply_filters( 'siteorigin_widgets_icon_families', array() );
+				/* @var $widget SiteOrigin_Widget */
+				$instance = $widget->update( $instance, $instance );
 
-				foreach ( $block_content['widgetIcons'] as $icon_font ) {
-					if ( ! wp_style_is( $icon_font ) ) {
-						$font_family = explode( 'siteorigin-widget-icon-font-', $icon_font )[1];
-						wp_enqueue_style( $icon_font, $widget_icon_families[ $font_family ]['style_uri'] );
+				$widget->widget( array(
+					'before_widget' => '',
+					'after_widget' => '',
+					'before_title' => $plain_title ? '' : '<h3 class="widget-title">',
+					'after_title' => $plain_title ? '' : '</h3>',
+				), $instance );
+			} else {
+				$widget->generate_and_enqueue_instance_styles( $instance );
+				$widget->enqueue_frontend_scripts( $instance );
+
+				// Check if this widget uses any icons that need to be enqueued.
+				if ( ! empty( $block_content['widgetIcons'] ) ) {
+					$widget_icon_families = apply_filters( 'siteorigin_widgets_icon_families', array() );
+
+					foreach ( $block_content['widgetIcons'] as $icon_font ) {
+						$style_uri = self::icon_font_style_uri( $icon_font, $widget_icon_families );
+
+						if ( $style_uri !== null && ! wp_style_is( $icon_font ) ) {
+							wp_enqueue_style( $icon_font, $style_uri );
+						}
 					}
 				}
+				echo $block_content['widgetMarkup'];
 			}
-			echo $block_content['widgetMarkup'];
-		}
 
-		$rendered_widget = ob_get_clean();
-		remove_filter( 'siteorigin_widgets_wrapper_classes_' . $widget->id_base, $add_custom_class_name );
-		unset( $GLOBALS['SITEORIGIN_WIDGET_BLOCK_RENDER'] );
+			$rendered_widget = ob_get_clean();
+		} finally {
+			// On the success path ob_get_clean() already popped the buffer. A
+			// non removable buffer opened by widget code cannot be discarded —
+			// stop rather than loop on it.
+			while ( ob_get_level() > $ob_level ) {
+				if ( ! @ob_end_clean() ) {
+					break;
+				}
+			}
+
+			// Only tear down the anchor filter this invocation added, and put the
+			// anchor back to what it was, so a nested render cannot strip an
+			// outer render's wrapper id.
+			if ( $anchor_filter_added ) {
+				remove_filter( 'siteorigin_widgets_wrapper_id_' . $widget->id_base, array( $this, 'add_widget_id' ), 10 );
+				$this->widgetAnchor = $prev_widget_anchor;
+			}
+
+			remove_filter( 'siteorigin_widgets_wrapper_classes_' . $widget->id_base, $add_custom_class_name );
+
+			// Restore rather than unset, so a nested render cannot clear the
+			// flag for a still active outer render.
+			if ( ! $had_render_flag ) {
+				unset( $GLOBALS['SITEORIGIN_WIDGET_BLOCK_RENDER'] );
+			}
+		}
 
 		return $rendered_widget;
 	}
@@ -748,13 +867,22 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 			return $prepared_post;
 		}
 
+		// Every widget block's comment starts this way, with any white space
+		// the block parser allows after the comment opens. Content without
+		// one is left exactly as it was sent, and is not parsed.
+		if ( ! preg_match( '#<!--\s+wp:sowb/#', $prepared_post->post_content ) ) {
+			return $prepared_post;
+		}
+
 		$blocks = parse_blocks( $prepared_post->post_content );
 		if ( empty( $blocks ) ) {
 			return $prepared_post;
 		}
 
+		$lenient = $this->is_lenient_rest_save();
+
 		foreach( $blocks as &$block ) {
-			$block = $this->sanitize_blocks( $block );
+			$block = $this->sanitize_blocks( $block, $lenient );
 
 			if ( is_wp_error( $block ) ) {
 				return $block;
@@ -765,7 +893,50 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 		return $prepared_post;
 	}
 
-	public function sanitize_blocks( $block ) {
+	/**
+	 * Whether the REST save now running is of a post type whose saves are
+	 * never rejected over a widget block.
+	 *
+	 * @return bool
+	 */
+	private function is_lenient_rest_save() {
+		$filter = (string) current_filter();
+		$prefix = 'rest_pre_insert_';
+
+		if ( strpos( $filter, $prefix ) !== 0 ) {
+			return false;
+		}
+
+		$post_type = substr( $filter, strlen( $prefix ) );
+
+		return isset( $this->rest_post_types[ $post_type ] ) && ! $this->rest_post_types[ $post_type ];
+	}
+
+	/**
+	 * The stylesheet of the icon font a stored style handle names.
+	 *
+	 * @param mixed $handle A handle from a block's stored widgetIcons.
+	 * @param array $families The registered icon families.
+	 *
+	 * @return string|null Null when the handle does not name a registered family.
+	 */
+	public static function icon_font_style_uri( $handle, $families ) {
+		$prefix = 'siteorigin-widget-icon-font-';
+
+		if ( ! is_string( $handle ) || strpos( $handle, $prefix ) !== 0 ) {
+			return null;
+		}
+
+		$family = substr( $handle, strlen( $prefix ) );
+
+		if ( ! is_array( $families ) || empty( $families[ $family ]['style_uri'] ) || ! is_string( $families[ $family ]['style_uri'] ) ) {
+			return null;
+		}
+
+		return $families[ $family ]['style_uri'];
+	}
+
+	public function sanitize_blocks( $block, $lenient = false ) {
 		if ( is_wp_error( $block ) ) {
 			return $block;
 		}
@@ -774,7 +945,9 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 			! empty( $block['blockName'] ) &&
 			strpos( $block['blockName'], 'sowb/' ) === 0
 		) {
-			$block = $this->sanitize_block( $block );
+			$block = $lenient ?
+				$this->sanitize_block_leniently( $block ) :
+				$this->sanitize_block( $block );
 
 			if ( is_wp_error( $block ) ) {
 				return $block;
@@ -786,7 +959,7 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 			is_array( $block['innerBlocks'] )
 		) {
 			foreach( $block['innerBlocks'] as $i => $inner ) {
-				$inner = $this->sanitize_blocks( $inner );
+				$inner = $this->sanitize_blocks( $inner, $lenient );
 
 				if ( is_wp_error( $inner ) ) {
 					return $inner;
@@ -807,7 +980,20 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 			return $block;
 		}
 
-		$rendered_widget = $this->get_widget_preview( $block['attrs'], false );
+		// Validate the HTML anchor and Additional CSS classes before the
+		// preview, so the stored markup only ever holds validated values.
+		$attrs = $block['attrs'];
+		$kept  = array();
+		foreach ( array( 'anchor', 'className' ) as $key ) {
+			unset( $attrs[ $key ] );
+			$value = self::get_valid_wrapper_attr( $block['attrs'], $key );
+			if ( $value !== null ) {
+				$attrs[ $key ] = $value;
+				$kept[ $key ]  = $value;
+			}
+		}
+
+		$rendered_widget = $this->get_widget_preview( $attrs, false );
 		if ( is_wp_error( $rendered_widget ) ) {
 			return $rendered_widget;
 		}
@@ -816,97 +1002,550 @@ class SiteOrigin_Widgets_Bundle_Widget_Block {
 			return new WP_Error( 'rest_invalid_param', __( 'Invalid Widgets Bundle data', 'so-widgets-bundle' ), array( 'status' => 400 ) );
 		}
 
-		$block['attrs'] = $rendered_widget;
+		// The preview returns widget data only, so carry the kept values.
+		$block['attrs'] = array_merge( $rendered_widget, $kept );
 		return $block;
 	}
 
+	/**
+	 * Rebuild a widget block's stored markup for a save that must not fail.
+	 *
+	 * The block keeps its other attributes. A block that cannot be rendered
+	 * (its widget isn't active, its class can't be worked out, its data is
+	 * refused, or its widget throws) is kept too, with its stored markup
+	 * emptied so the front end renders it live and prints nothing stale. A
+	 * widget that isn't active is never activated here.
+	 *
+	 * @param array $block The parsed block.
+	 *
+	 * @return array The block.
+	 */
+	public function sanitize_block_leniently( $block ) {
+		$attrs = ! empty( $block['attrs'] ) && is_array( $block['attrs'] ) ? $block['attrs'] : array();
+
+		// What the block holds that isn't built here.
+		$own = $attrs;
+		unset( $own['widgetMarkup'], $own['widgetIcons'], $own['html'], $own['anchor'], $own['className'] );
+
+		$kept = array();
+		foreach ( array( 'anchor', 'className' ) as $key ) {
+			$value = self::get_valid_wrapper_attr( $attrs, $key );
+			if ( $value !== null ) {
+				$kept[ $key ] = $value;
+			}
+		}
+
+		$unrendered = array_merge(
+			$own,
+			array(
+				'widgetMarkup' => '',
+				'widgetIcons' => array(),
+			),
+			$kept
+		);
+
+		// Everything that touches the widget is inside this boundary, so
+		// nothing a block holds, however malformed, can stop the save.
+		try {
+			$widget_class = $this->resolve_widget_class( $attrs, empty( $block['blockName'] ) ? '' : $block['blockName'] );
+
+			$rendered_widget = null;
+			if (
+				is_string( $widget_class ) &&
+				$widget_class !== '' &&
+				! empty( SiteOrigin_Widgets_Widget_Manager::get_widget_instance( $widget_class ) )
+			) {
+				$rendered_widget = $this->get_widget_preview(
+					array_merge( $own, array( 'widgetClass' => $widget_class ), $kept ),
+					false
+				);
+			}
+		} catch ( Throwable $e ) {
+			$rendered_widget = null;
+		}
+
+		if ( empty( $rendered_widget ) || ! is_array( $rendered_widget ) ) {
+			$block['attrs'] = $unrendered;
+
+			return $block;
+		}
+
+		$block['attrs'] = array_merge( $own, $rendered_widget, $kept );
+
+		return $block;
+	}
+
+	/**
+	 * Return the anchor when valid, or the filtered className (valid tokens
+	 * joined by single spaces, at most 255 bytes); null when nothing is kept.
+	 *
+	 * An anchor is kept whole or not at all. A className is filtered token by
+	 * token: only tokens made of letters, digits, `-` and `_` are kept, which
+	 * is the set sanitize_html_class() keeps when the wrapper is rendered. The
+	 * value "0" is never kept, because the render checks use empty().
+	 *
+	 * @param array|ArrayAccess $attrs Block attrs or a WP_REST_Request.
+	 * @param string            $key   'anchor' or 'className'; any other key returns null.
+	 *
+	 * @return string|null
+	 */
+	private static function get_valid_wrapper_attr( $attrs, $key ) {
+		if ( ! isset( $attrs[ $key ] ) || ! is_string( $attrs[ $key ] ) ) {
+			return null;
+		}
+
+		$value = $attrs[ $key ];
+
+		if ( $key === 'anchor' ) {
+			if (
+				$value === '0' ||
+				strlen( $value ) > 255 ||
+				! preg_match( '/\A[^\s\p{Z}\p{Cc}#<>"\'&]+\z/u', $value )
+			) {
+				return null;
+			}
+
+			return $value;
+		}
+
+		if ( $key !== 'className' ) {
+			return null;
+		}
+
+		$class_name = '';
+		foreach ( explode( ' ', $value ) as $token ) {
+			if ( $token === '' || ! preg_match( '/\A[A-Za-z0-9_-]+\z/', $token ) ) {
+				continue;
+			}
+
+			$joined = $class_name === '' ? $token : $class_name . ' ' . $token;
+			if ( strlen( $joined ) > 255 ) {
+				break;
+			}
+
+			$class_name = $joined;
+		}
+
+		if ( $class_name === '' || $class_name === '0' ) {
+			return null;
+		}
+
+		return $class_name;
+	}
+
+	/**
+	 * Whether the next get_widget_preview() call is the editor's preview
+	 * request, which saves nothing. Set by get_editor_preview().
+	 *
+	 * @var bool
+	 */
+	private $editor_preview = false;
+
+	/**
+	 * Build the preview the block editor asks for while a block is edited.
+	 * Nothing is saved, so the widget's stylesheet is left in place.
+	 *
+	 * @param array|WP_REST_Request $block The block's widgetClass and widgetData.
+	 */
+	public function get_editor_preview( $block ) {
+		$this->editor_preview = true;
+
+		try {
+			return $this->get_widget_preview( $block );
+		} finally {
+			$this->editor_preview = false;
+		}
+	}
+
 	public function get_widget_preview( $block, $just_html = true ) {
+		// Taken here, before anything else runs, so a preview built from
+		// inside this one is treated as a save.
+		$editor_preview = $this->editor_preview;
+		$this->editor_preview = false;
+
 		$widget_class = empty( $block['widgetClass'] ) ? '' : $block['widgetClass'];
 		$widget_data = empty( $block['widgetData'] ) ? array() : $block['widgetData'];
 
+		$untrusted = $this->untrusted_write !== null;
+
 		$widget = SiteOrigin_Widgets_Widget_Manager::get_widget_instance( $widget_class );
-		// Attempt to activate the widget if it's not already active.
-		if ( ! empty( $widget_class ) && empty( $widget ) ) {
+		// Attempt to activate the widget if it's not already active. An
+		// untrusted write never activates a widget; it only uses loaded ones.
+		if ( ! $untrusted && ! empty( $widget_class ) && empty( $widget ) ) {
 			$widget = SiteOrigin_Widgets_Bundle::single()->load_missing_widget( false, $widget_class );
 		}
 
 		// This ensures styles are added inline.
 		add_filter( 'siteorigin_widgets_is_preview', '__return_true' );
+
+		// Everything this preview sets up is torn down in the finally block, so
+		// a widget that throws cannot leave the preview flag, the anchor filter
+		// or an open output buffer behind. The flag and anchor are restored
+		// rather than cleared, so a nested preview cannot reset an outer one.
+		$had_preview_flag    = array_key_exists( 'SO_WIDGETS_BUNDLE_PREVIEW_RENDER', $GLOBALS );
+		$prev_preview_flag   = $had_preview_flag ? $GLOBALS['SO_WIDGETS_BUNDLE_PREVIEW_RENDER'] : null;
+		$ob_level            = ob_get_level();
+		$anchor_filter_added = false;
+		$prev_widget_anchor  = $this->widgetAnchor;
+		$class_filter        = null;
+
 		$GLOBALS[ 'SO_WIDGETS_BUNDLE_PREVIEW_RENDER' ] = true;
 
-		$valid_widget_class = ! empty( $widget ) &&
-							  is_object( $widget ) &&
-							  is_subclass_of( $widget, 'SiteOrigin_Widget' );
+		try {
+			$valid_widget_class = ! empty( $widget ) &&
+								  is_object( $widget ) &&
+								  is_subclass_of( $widget, 'SiteOrigin_Widget' );
 
-		if ( $valid_widget_class && ! empty( $widget_data ) ) {
-			ob_start();
-			// Add anchor to widget wrapper.
-			if ( ! empty( $block['anchor'] ) ) {
-				$this->widgetAnchor = $block['anchor'];
-				add_filter( 'siteorigin_widgets_wrapper_id_' . $widget->id_base, array( $this, 'add_widget_id' ), 10, 3 );
-			}
-			/* @var $widget SiteOrigin_Widget */
-			$instance = $widget->update( $widget_data, $widget_data );
-			$widget->widget( array(), $instance );
-			$rendered_widget = array();
-			$rendered_widget['html'] = ob_get_clean();
+			if ( $valid_widget_class && ! empty( $widget_data ) ) {
+				ob_start();
+				// Add anchor to widget wrapper.
+				if ( ! empty( $block['anchor'] ) ) {
+					$this->widgetAnchor = $block['anchor'];
+					add_filter( 'siteorigin_widgets_wrapper_id_' . $widget->id_base, array( $this, 'add_widget_id' ), 10, 3 );
+					$anchor_filter_added = true;
+				}
 
-			if ( ! empty( $block['anchor'] ) ) {
-				remove_filter( 'siteorigin_widgets_wrapper_id_' . $widget->id_base, array( $this, 'add_widget_id' ), 10 );
-			}
+				// Add Additional CSS classes to the wrapper, so cached markup has them.
+				$class_name = self::get_valid_wrapper_attr( $block, 'className' );
+				if ( $class_name !== null ) {
+					$class_filter = function ( $class_names ) use ( $class_name ) {
+						return array_merge( $class_names, explode( ' ', $class_name ) );
+					};
+					add_filter( 'siteorigin_widgets_wrapper_classes_' . $widget->id_base, $class_filter );
+				}
 
-			// Check if this widget loaded any icons, and if it has, store them.
-			$styles = wp_styles();
+				/* @var $widget SiteOrigin_Widget */
+				$instance = $editor_preview
+					? $widget->update_without_saving( $widget_data )
+					: $widget->update( $widget_data, $widget_data );
 
-			if ( ! empty( $styles->queue ) ) {
-				$rendered_widget['widgetIcons'] = array();
+				// Untrusted data is normalised and floored before it is
+				// rendered, so the cached markup is built from floored data.
+				if ( $untrusted ) {
+					$instance = SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::normalize( $instance );
 
-				foreach ( $styles->queue as $style ) {
-					if ( strpos( $style, 'siteorigin-widget-icon-font' ) !== false ) {
-						$rendered_widget['widgetIcons'][] = $style;
+					if ( ! is_array( $instance ) || empty( $instance ) ) {
+						throw new UnexpectedValueException( 'The widget returned an empty instance.' );
+					}
+
+					$instance = $this->floor_untrusted_instance( $instance );
+				}
+
+				$widget->widget( array(), $instance );
+				$rendered_widget = array();
+				$rendered_widget['html'] = ob_get_clean();
+
+				// Store the icon fonts queued once this widget has rendered. The
+				// list can include a font an earlier widget in the same request
+				// queued; a block then loads a stylesheet it does not use.
+				$styles = wp_styles();
+
+				if ( ! empty( $styles->queue ) ) {
+					$rendered_widget['widgetIcons'] = array();
+
+					foreach ( $styles->queue as $style ) {
+						if ( is_string( $style ) && strpos( $style, 'siteorigin-widget-icon-font-' ) === 0 ) {
+							$rendered_widget['widgetIcons'][] = $style;
+						}
 					}
 				}
+			} else {
+				if ( empty( $valid_widget_class ) ) {
+					$rendered_widget = new WP_Error(
+						400,
+						'Invalid or missing widget class: ' . $widget_class,
+						array(
+							'status' => 400,
+						)
+					);
+				} elseif ( empty( $widget_data ) ) {
+					$rendered_widget = new WP_Error(
+						400,
+						'Unable to render preview. Invalid or missing widget data.',
+						array(
+							'status' => 400,
+						)
+					);
+				}
 			}
-		} else {
-			if ( empty( $valid_widget_class ) ) {
-				$rendered_widget = new WP_Error(
-					400,
-					'Invalid or missing widget class: ' . $widget_class,
-					array(
-						'status' => 400,
-					)
+
+			if ( $just_html || is_wp_error( $rendered_widget ) ) {
+				return $rendered_widget;
+			}
+
+			// If there's a style tag, we can't set set widgetMarkup.
+			if ( strpos( $rendered_widget['html'], '<style' ) !== false ) {
+				$rendered_widget['widgetMarkup'] = '';
+			} else {
+				$rendered_widget['widgetMarkup'] = $rendered_widget['html'];
+			}
+
+			if ( $untrusted ) {
+				return array(
+					'widgetClass' => $widget_class,
+					'widgetData' => $instance,
+					'widgetMarkup' => $rendered_widget['widgetMarkup'],
+					'html' => $rendered_widget['html'],
+					'widgetIcons' => isset( $rendered_widget['widgetIcons'] ) ? $rendered_widget['widgetIcons'] : array(),
 				);
-			} elseif ( empty( $widget_data ) ) {
-				$rendered_widget = new WP_Error(
-					400,
-					'Unable to render preview. Invalid or missing widget data.',
-					array(
-						'status' => 400,
-					)
-				);
+			}
+
+			return array(
+				'widgetClass' => $widget_class,
+				'widgetData' => $widget_data,
+				'widgetMarkup' => $rendered_widget['widgetMarkup'],
+				'html' => $rendered_widget['html'],
+				'widgetIcons' => isset( $rendered_widget['widgetIcons'] ) ? $rendered_widget['widgetIcons'] : array(),
+			);
+		} finally {
+			// On the success path ob_get_clean() already popped the buffer. A
+			// non removable buffer opened by widget code cannot be discarded,
+			// so stop rather than loop on it.
+			while ( ob_get_level() > $ob_level ) {
+				if ( ! @ob_end_clean() ) {
+					break;
+				}
+			}
+
+			if ( $anchor_filter_added ) {
+				remove_filter( 'siteorigin_widgets_wrapper_id_' . $widget->id_base, array( $this, 'add_widget_id' ), 10 );
+				$this->widgetAnchor = $prev_widget_anchor;
+			}
+
+			if ( $class_filter ) {
+				remove_filter( 'siteorigin_widgets_wrapper_classes_' . $widget->id_base, $class_filter );
+			}
+
+			if ( $had_preview_flag ) {
+				$GLOBALS['SO_WIDGETS_BUNDLE_PREVIEW_RENDER'] = $prev_preview_flag;
+			} else {
+				unset( $GLOBALS['SO_WIDGETS_BUNDLE_PREVIEW_RENDER'] );
+			}
+		}
+	}
+
+	/**
+	 * Floor one untrusted string: HTML allowed in post content only, and no
+	 * shortcode, literal or encoded.
+	 *
+	 * KSES runs first, so its entity normalisation cannot undo the
+	 * neutralising.
+	 *
+	 * @param string $text The text.
+	 *
+	 * @return string
+	 */
+	public static function floor_string( $text ) {
+		return SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::neutralize_shortcodes( wp_kses_post( $text ) );
+	}
+
+	/**
+	 * Floor every string of a patch.
+	 *
+	 * @param mixed $value The normalised value.
+	 *
+	 * @return mixed
+	 */
+	private static function floor_strings_deep( $value ) {
+		if ( is_string( $value ) ) {
+			return self::floor_string( $value );
+		}
+
+		if ( is_array( $value ) ) {
+			foreach ( $value as $key => $item ) {
+				$value[ $key ] = self::floor_strings_deep( $item );
 			}
 		}
 
-		unset( $GLOBALS['SO_WIDGETS_BUNDLE_PREVIEW_RENDER'] );
+		return $value;
+	}
 
-		if ( $just_html || is_wp_error( $rendered_widget ) ) {
-			return $rendered_widget;
+	/**
+	 * Floor a widget instance produced from untrusted data.
+	 *
+	 * Fields the caller did not supply keep their stored value. Where no
+	 * supplied path overlaps a path, and the stored instance holds a leaf (a
+	 * non-array value or an empty array) at it, the stored leaf is returned
+	 * exactly, whatever update() made of it. This is decided from the stored
+	 * instance and the supplied paths alone, both taken before update() ran.
+	 *
+	 * Only paths update() still outputs are walked, so keys it drops stay
+	 * dropped. _sow_form_timestamp keeps update()'s value, as it marks this
+	 * write. Every other string is floored: supplied values, and values
+	 * update() or a sanitize filter created at a path the stored instance
+	 * does not hold.
+	 *
+	 * @param mixed $value The normalised instance, or a part of it.
+	 * @param array $path  Keys that lead to $value.
+	 *
+	 * @return mixed
+	 */
+	private function floor_untrusted_instance( $value, array $path = array() ) {
+		if (
+			$path !== array( '_sow_form_timestamp' ) &&
+			! SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::paths_overlap( $path, $this->untrusted_write['supplied'] )
+		) {
+			$found = false;
+			$stored = SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::get_path( $this->untrusted_write['stored'], $path, $found );
+
+			if ( $found && ( ! is_array( $stored ) || empty( $stored ) ) ) {
+				return $stored;
+			}
 		}
 
-		// If there's a style tag, we can't set set widgetMarkup.
-		if ( strpos( $rendered_widget['html'], '<style' ) !== false ) {
-			$rendered_widget['widgetMarkup'] = '';
-		} else {
-			$rendered_widget['widgetMarkup'] = $rendered_widget['html'];
+		if ( is_string( $value ) ) {
+			return self::floor_string( $value );
 		}
 
-		return array(
-			'widgetClass' => $widget_class,
-			'widgetData' => $widget_data,
-			'widgetMarkup' => $rendered_widget['widgetMarkup'],
-			'html' => $rendered_widget['html'],
-			'widgetIcons' => isset( $rendered_widget['css'] ) ? $rendered_widget['widgetIcons'] : array(),
+		if ( is_array( $value ) ) {
+			foreach ( $value as $key => $item ) {
+				$item_path = $path;
+				$item_path[] = $key;
+				$value[ $key ] = $this->floor_untrusted_instance( $item, $item_path );
+			}
+		}
+
+		return $value;
+	}
+
+	/**
+	 * Apply untrusted widget data to a widget block's attributes.
+	 *
+	 * The patch holds only the fields to change. It merges into the stored
+	 * instance field by field, so omitted fields keep their stored value.
+	 * Every supplied string is floored before the widget sees it, the widget's
+	 * update() runs once, and in its result omitted fields get their stored
+	 * value back and every other string is floored again (see
+	 * floor_untrusted_instance()) before the markup cache is rebuilt from it.
+	 * The widget must be active; it is never activated here.
+	 *
+	 * @param array $attrs Target block attrs (widgetClass, stored widgetData, anchor, className, ...).
+	 * @param mixed $patch Fields to change (array or object).
+	 *
+	 * @return array|WP_Error New attrs. WP_Error codes: sowb_widget_data_invalid (400),
+	 *         sowb_widget_unavailable (404), sowb_widget_sanitize_failed (400), sowb_invalid_widget_data (400),
+	 *         or a WP_Error from get_widget_preview().
+	 */
+	public function sanitize_widget_block_untrusted( array $attrs, $patch ) {
+		$invalid = new WP_Error(
+			'sowb_widget_data_invalid',
+			__( 'The widget_data must be a non-empty object whose field names contain only letters, digits, underscores and hyphens, nested no deeper than the allowed limit.', 'so-widgets-bundle' ),
+			array( 'status' => 400 )
 		);
+
+		try {
+			$patch = SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::normalize( $patch );
+
+			if ( ! is_array( $patch ) || empty( $patch ) ) {
+				return $invalid;
+			}
+
+			SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::assert_patch_keys( $patch );
+		} catch ( Throwable $e ) {
+			return $invalid;
+		}
+
+		$widget_class = isset( $attrs['widgetClass'] ) && is_string( $attrs['widgetClass'] ) ? $attrs['widgetClass'] : '';
+		$active = false;
+
+		if ( $widget_class !== '' && class_exists( 'SiteOrigin_Widgets_Abilities' ) ) {
+			foreach ( SiteOrigin_Widgets_Abilities::single()->get_active_widgets() as $entry ) {
+				if ( $entry['class'] === $widget_class ) {
+					$active = true;
+					break;
+				}
+			}
+		}
+
+		if ( ! $active ) {
+			return new WP_Error(
+				'sowb_widget_unavailable',
+				__( 'This widget is not an active SiteOrigin Widgets Bundle widget. Call sowb/widget-list for the available widgets. A site administrator can activate widgets at Plugins > SiteOrigin Widgets.', 'so-widgets-bundle' ),
+				array( 'status' => 404 )
+			);
+		}
+
+		$patch = self::floor_strings_deep( $patch );
+
+		try {
+			$stored = SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::normalize(
+				isset( $attrs['widgetData'] ) ? $attrs['widgetData'] : array()
+			);
+		} catch ( Throwable $e ) {
+			$stored = array();
+		}
+
+		if ( ! is_array( $stored ) ) {
+			$stored = array();
+		}
+
+		$merged = SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::merge( $stored, $patch );
+
+		$previous_context = $this->untrusted_write;
+		$this->untrusted_write = array(
+			'stored' => $stored,
+			'supplied' => SiteOrigin_Widgets_Bundle_Untrusted_Widget_Data::leaf_paths( $patch ),
+		);
+
+		try {
+			$preview = $this->get_widget_preview(
+				array_merge( $attrs, array( 'widgetData' => $merged ) ),
+				false
+			);
+		} catch ( Throwable $e ) {
+			return new WP_Error(
+				'sowb_widget_sanitize_failed',
+				__( 'The widget could not process the supplied data.', 'so-widgets-bundle' ),
+				array( 'status' => 400 )
+			);
+		} finally {
+			$this->untrusted_write = $previous_context;
+		}
+
+		if ( is_wp_error( $preview ) ) {
+			return $preview;
+		}
+
+		if ( empty( $preview ) ) {
+			return new WP_Error(
+				'sowb_invalid_widget_data',
+				__( 'Invalid Widgets Bundle data', 'so-widgets-bundle' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		return array_merge(
+			$attrs,
+			array(
+				'widgetClass' => $preview['widgetClass'],
+				'widgetData' => $preview['widgetData'],
+				'widgetMarkup' => $preview['widgetMarkup'],
+				'widgetIcons' => $preview['widgetIcons'],
+			)
+		);
+	}
+
+	/**
+	 * Resolve the widget class for a block from its attributes, falling back
+	 * to deriving it from the block name.
+	 *
+	 * @param array  $attrs The block attributes.
+	 * @param string $block_name The block name (e.g. `sowb/siteorigin-widget-hero-widget`).
+	 *
+	 * @return string|null The widget class, or null when unresolvable.
+	 */
+	public function resolve_widget_class( $attrs, $block_name ) {
+		if ( ! empty( $attrs['widgetClass'] ) ) {
+			return $attrs['widgetClass'];
+		}
+
+		if ( empty( $block_name ) ) {
+			return null;
+		}
+
+		$found = $this->find_widget_class_by_block_name( $block_name );
+
+		return empty( $found ) ? null : $found;
 	}
 
 	public function block_migration_consent() {

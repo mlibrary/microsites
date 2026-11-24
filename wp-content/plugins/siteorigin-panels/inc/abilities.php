@@ -18,7 +18,7 @@
  * exposure, like the read-only REST route in inc/ai-exposure.php. The premium
  * addon will later IMPLEMENT the AI behaviour that CALLS these abilities.
  *
- * @since {NEXT_VERSION}
+ * @since 2.38.0
  * @api
  */
 class SiteOrigin_Panels_Abilities {
@@ -57,7 +57,7 @@ class SiteOrigin_Panels_Abilities {
 	 * the AIOSEO precedent). Guarded for environments without the Abilities API,
 	 * same as register_abilities(), so core never fatals on WP < 6.9.
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.38.0
 	 * @api
 	 */
 	public function register_ability_category() {
@@ -81,7 +81,7 @@ class SiteOrigin_Panels_Abilities {
 	 * plugin absent): we bail early rather than fatal. The plugin supports a wide
 	 * range of WordPress versions, so core must stay safe where the API is missing.
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.38.0
 	 * @api
 	 */
 	public function register_abilities() {
@@ -136,8 +136,9 @@ class SiteOrigin_Panels_Abilities {
 				'permission_callback' => array( $this, 'layout_get_permission' ),
 				'execute_callback'    => array( $this, 'layout_get' ),
 				'meta'                => array(
-					'readonly'     => true,
+					'annotations'  => array( 'readonly' => true ),
 					'show_in_rest' => true,
+					'mcp'          => array( 'public' => true ),
 				),
 			)
 		);
@@ -146,7 +147,7 @@ class SiteOrigin_Panels_Abilities {
 			'siteorigin-panels/layout-update',
 			array(
 				'label'               => __( 'Update Page Builder layout', 'siteorigin-panels' ),
-				'description'         => __( "Writes a post's Page Builder layout — either the classic (meta-stored) layout, or a specific block-stored Layout Block selected by block_index (the 0-based index from layout-get). The incoming layout is re-sanitized through Page Builder's widget sanitizer before being persisted, so input is never trusted raw. When a post has multiple Layout Blocks, block_index is required; if it is missing or out of range the call declines as 'block-ambiguous' rather than guessing.", 'siteorigin-panels' ),
+				'description'         => __( "Writes a post's Page Builder layout — either the classic (meta-stored) layout, or a specific block-stored Layout Block selected by block_index (the 0-based index from layout-get). The incoming layout is re-sanitized through Page Builder's widget sanitizer before being persisted, so input is never trusted raw. A layout the builder cannot load is not saved. When a post has multiple Layout Blocks, block_index is required; if it is missing or out of range the call declines as 'block-ambiguous' rather than guessing.", 'siteorigin-panels' ),
 				'category'            => 'siteorigin-panels',
 				'input_schema'        => array(
 					'type'                 => 'object',
@@ -158,11 +159,11 @@ class SiteOrigin_Panels_Abilities {
 						),
 						'panels_data' => array(
 							'type'        => 'object',
-							'description' => __( 'Canonical panels_data to persist (widgets, grids, grid_cells).', 'siteorigin-panels' ),
+							'description' => __( 'Canonical panels_data to persist, in the shape layout-get returns: widgets, grids and grid_cells lists. Each grid_cells entry needs a numeric grid that points at an existing row. Each widget needs a numeric panels_info.grid and panels_info.cell that point at an existing row and cell. A layout that does not meet this is not saved. An empty object clears a classic layout.', 'siteorigin-panels' ),
 						),
 						'block_index' => array(
-							'type'        => 'integer',
-							'description' => __( 'For block-stored posts, the 0-based index (from layout-get) of the Layout Block to write. Optional for a single-block post (defaults to 0); required when the post has multiple Layout Blocks. Ignored for classic/meta posts.', 'siteorigin-panels' ),
+							'type'        => array( 'integer', 'null' ),
+							'description' => __( 'For block-stored posts, the 0-based index (from layout-get) of the Layout Block to write. Optional for a single-block post (defaults to 0); required when the post has multiple Layout Blocks. Ignored for classic/meta posts. null, as layout-get returns for a classic layout, is the same as leaving it out.', 'siteorigin-panels' ),
 							'minimum'     => 0,
 						),
 					),
@@ -186,6 +187,7 @@ class SiteOrigin_Panels_Abilities {
 				'execute_callback'    => array( $this, 'layout_update' ),
 				'meta'                => array(
 					'show_in_rest' => true,
+					'mcp'          => array( 'public' => true ),
 				),
 			)
 		);
@@ -197,7 +199,7 @@ class SiteOrigin_Panels_Abilities {
 	 * Authorization, not just authentication: the caller must be able to edit the
 	 * target post to update its layout (mirrors the read seam's check).
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.38.0
 	 * @api
 	 *
 	 * @param array $input Ability input — expects post_id.
@@ -232,7 +234,7 @@ class SiteOrigin_Panels_Abilities {
 	 * The incoming layout MUST traverse process_raw_widgets() before persist — the
 	 * same §3 guarantee every other write path enforces; input is never trusted raw.
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.38.0
 	 * @api
 	 *
 	 * @param array $input Ability input — expects post_id, panels_data; optional block_index.
@@ -279,43 +281,89 @@ class SiteOrigin_Panels_Abilities {
 			);
 		}
 
-		$old_panels_data = get_post_meta( $post_id, 'panels_data', true );
-		$has_meta_layout = ! empty( $old_panels_data );
+		// The pre-write hook (siteorigin_panels_layout_update_pre_write) can stop
+		// the write on either storage path; nothing is stored or rendered then.
+		try {
+			$old_panels_data = get_post_meta( $post_id, 'panels_data', true );
+			$has_meta_layout = ! empty( $old_panels_data );
 
-		// No block_index given AND a meta layout exists → write meta. This covers
-		// the pure-classic post and honors the meta entry layout-get advertises on
-		// a mixed post (so its classic layout stays writable).
-		if ( $block_index === null && $has_meta_layout ) {
+			// No block_index given AND a meta layout exists → write meta. This covers
+			// the pure-classic post and honors the meta entry layout-get advertises on
+			// a mixed post (so its classic layout stays writable).
+			if ( $block_index === null && $has_meta_layout ) {
+				return $this->update_meta_layout( $post_id, $panels_data, $old_panels_data );
+			}
+
+			// Block-stored: write the targeted Layout Block (never guess on ambiguity).
+			$block_count = $this->count_layout_blocks( $post );
+			if ( $block_count > 0 ) {
+				return $this->update_block_layout( $post, $block_count, $block_index, $panels_data );
+			}
+
+			// No TARGETABLE top-level block, but the post visibly contains a Layout
+			// Block the walk could not target (nested inside a container block, or with
+			// empty panelsData). Decline: writing a classic meta layout here would
+			// create a NEW competing layout while the untargetable block keeps
+			// rendering — duplicate content. (A mixed post with a real meta layout was
+			// already handled by the block_index === null && has_meta branch above; a
+			// post with a qualifying top-level block took the block path above.)
+			if (
+				function_exists( 'has_block' ) &&
+				has_block( SiteOrigin_Panels_AI_Exposure::single()->layout_block_name(), $post )
+			) {
+				return array(
+					'post_id' => $post_id,
+					'updated' => false,
+					'source'  => 'unsupported',
+					'message' => __( 'This post contains Layout Block(s) that cannot be targeted (nested inside another block, or without layout data). Writing a classic layout here could create duplicate content.', 'siteorigin-panels' ),
+				);
+			}
+
+			// No blocks present → meta path (creates/updates the classic layout).
 			return $this->update_meta_layout( $post_id, $panels_data, $old_panels_data );
+		} catch ( SiteOrigin_Panels_Layout_Update_Aborted $e ) {
+			return $e->get_error();
+		}
+	}
+
+	/**
+	 * Coerce every entry of $panels_data['widgets'] to an array so no object- or
+	 * scalar-shaped widget can slip past process_raw_widgets()'s
+	 * `if ( ! is_array( $widget ) ) continue;` skip (inc/admin.php) and
+	 * kses_deep()'s non-array passthrough and reach persistence unsanitized.
+	 *
+	 * Casting a stdClass widget ENTRY to an assoc array is sufficient: once the
+	 * entry is an array, process_raw_widgets() runs the widget's update() over it
+	 * and the layout-update floor filters its strings, including strings inside
+	 * stdClass values nested in it.
+	 *
+	 * Reachable only from the AI direct-caller path; classic/import/live-editor
+	 * saves receive $_POST/editor JSON already decoded to arrays.
+	 *
+	 * @param array      $panels_data Incoming canonical panels_data.
+	 * @param array|null $object_keys Set to the normalized keys of the entries that arrived as objects.
+	 * @return array Panels_data with every widgets entry normalized to an array.
+	 */
+	protected function normalize_widget_entries( $panels_data, &$object_keys = null ) {
+		$object_keys = array();
+
+		if ( empty( $panels_data['widgets'] ) || ! is_array( $panels_data['widgets'] ) ) {
+			return $panels_data;
 		}
 
-		// Block-stored: write the targeted Layout Block (never guess on ambiguity).
-		$block_count = $this->count_layout_blocks( $post );
-		if ( $block_count > 0 ) {
-			return $this->update_block_layout( $post, $block_count, $block_index, $panels_data );
+		$normalized = array();
+		foreach ( $panels_data['widgets'] as $widget ) {
+			if ( is_object( $widget ) ) {
+				$object_keys[] = count( $normalized );
+				$normalized[]  = (array) $widget;
+			} elseif ( is_array( $widget ) ) {
+				$normalized[] = $widget;
+			}
+			// Scalars / null are dropped: not a valid widget shape, never persisted.
 		}
+		$panels_data['widgets'] = $normalized;
 
-		// No TARGETABLE top-level block, but the post visibly contains a Layout
-		// Block the walk could not target (nested inside a container block, or with
-		// empty panelsData). Decline: writing a classic meta layout here would
-		// create a NEW competing layout while the untargetable block keeps
-		// rendering — duplicate content. (A mixed post with a real meta layout was
-		// already handled by the block_index === null && has_meta branch above; a
-		// post with a qualifying top-level block took the block path above.)
-		if (
-			function_exists( 'has_block' ) &&
-			has_block( SiteOrigin_Panels_AI_Exposure::single()->layout_block_name(), $post )
-		) {
-			return array(
-				'post_id' => $post_id,
-				'updated' => false,
-				'source'  => 'unsupported',
-				'message' => __( 'This post contains Layout Block(s) that cannot be targeted (nested inside another block, or without layout data). Writing a classic layout here could create duplicate content.', 'siteorigin-panels' ),
-			);
-		}
-
-		// No blocks present → meta path (creates/updates the classic layout).
-		return $this->update_meta_layout( $post_id, $panels_data, $old_panels_data );
+		return $panels_data;
 	}
 
 	/**
@@ -329,52 +377,23 @@ class SiteOrigin_Panels_Abilities {
 	 * persisted raw; the value is double-slashed because update_post_meta()
 	 * wp_unslash()es its input.
 	 *
+	 * After the kses floor, a layout that holds a widget or a row must pass
+	 * SiteOrigin_Panels_Admin::validate_layout_structure(), the rule an editor
+	 * save applies. A layout that does not pass is declined as 'unsupported'
+	 * and nothing is stored, deleted or mirrored.
+	 *
+	 * The `siteorigin_panels_layout_update_pre_write` hook then fires once,
+	 * before the empty-layout delete, the meta update and the copy-content
+	 * refresh; an abort stops the write there.
+	 *
 	 * @param int   $post_id         The post to write to.
 	 * @param array $panels_data     Incoming canonical panels_data.
 	 * @param mixed $old_panels_data Existing meta value (any scalar/array from get_post_meta).
 	 *
+	 * @throws SiteOrigin_Panels_Layout_Update_Aborted When the pre-write hook stops the write.
+	 *
 	 * @return array The layout-update result array.
 	 */
-	/**
-	 * Coerce every entry of $panels_data['widgets'] to an array so no object- or
-	 * scalar-shaped widget can slip past process_raw_widgets()'s
-	 * `if ( ! is_array( $widget ) ) continue;` skip (inc/admin.php) and
-	 * kses_deep()'s non-array passthrough and reach persistence unsanitized.
-	 *
-	 * Casting a stdClass widget ENTRY to an assoc array is sufficient: once the
-	 * entry is an array, process_raw_widgets() runs the widget's update() over it
-	 * and kses_deep() recurses its string leaves. kses_deep() recurses only
-	 * is_array values, so a stdClass nested INSIDE a widget (e.g. an object-valued
-	 * setting) would still be skipped by the floor — that deeper case is out of
-	 * scope here: it is not the reported finding, widget schema values are
-	 * scalars/arrays not objects, and casting arbitrarily deep risks corrupting
-	 * legitimate structures.
-	 *
-	 * Reachable only from the AI direct-caller path; classic/import/live-editor
-	 * saves receive $_POST/editor JSON already decoded to arrays.
-	 *
-	 * @param array $panels_data Incoming canonical panels_data.
-	 * @return array Panels_data with every widgets entry normalized to an array.
-	 */
-	protected function normalize_widget_entries( $panels_data ) {
-		if ( empty( $panels_data['widgets'] ) || ! is_array( $panels_data['widgets'] ) ) {
-			return $panels_data;
-		}
-
-		$normalized = array();
-		foreach ( $panels_data['widgets'] as $widget ) {
-			if ( is_object( $widget ) ) {
-				$normalized[] = (array) $widget;
-			} elseif ( is_array( $widget ) ) {
-				$normalized[] = $widget;
-			}
-			// Scalars / null are dropped: not a valid widget shape, never persisted.
-		}
-		$panels_data['widgets'] = $normalized;
-
-		return $panels_data;
-	}
-
 	protected function update_meta_layout( $post_id, $panels_data, $old_panels_data ) {
 		$admin = SiteOrigin_Panels_Admin::single();
 
@@ -395,18 +414,77 @@ class SiteOrigin_Panels_Abilities {
 
 		// Coerce object/scalar widget entries to arrays so none slips past the
 		// sanitizer (see normalize_widget_entries()).
-		$panels_data = $this->normalize_widget_entries( $panels_data );
+		$object_keys = array();
+		$panels_data = $this->normalize_widget_entries( $panels_data, $object_keys );
 
-		$panels_data['widgets'] = $admin->process_raw_widgets(
-			! empty( $panels_data['widgets'] ) ? $panels_data['widgets'] : array(),
-			! empty( $old_panels_data['widgets'] ) ? $old_panels_data['widgets'] : false,
-			false
-		);
+		// The sanitizers below recurse without a cycle check.
+		SiteOrigin_Panels_Layout_Update_Unchanged::assert_walkable( $panels_data );
+
+		// Widgets the caller sent back unchanged keep their stored value: they
+		// skip update() and the floor. A stored widget that is cyclic or holds an
+		// unsupported object is never matched and never reaches a replacement's
+		// update(); process_raw_widgets() already ignores non-array entries.
+		$old_widgets = ! empty( $old_panels_data['widgets'] ) ? $old_panels_data['widgets'] : false;
+		$restored    = array();
+		$snapshots   = array();
+		$emulator    = array();
+		if ( is_array( $old_widgets ) ) {
+			$baseline = array();
+			foreach ( $old_widgets as $key => $widget ) {
+				if ( SiteOrigin_Panels_Layout_Update_Unchanged::comparable( $widget ) ) {
+					$baseline[ $key ] = $widget;
+				} elseif ( is_array( $widget ) ) {
+					unset( $old_widgets[ $key ] );
+				}
+			}
+
+			if ( ! empty( $panels_data['widgets'] ) && is_array( $panels_data['widgets'] ) && ! empty( $baseline ) ) {
+				$incoming = array();
+				foreach ( $panels_data['widgets'] as $key => $widget ) {
+					if ( SiteOrigin_Panels_Layout_Update_Unchanged::comparable( $widget ) ) {
+						$incoming[ $key ] = $widget;
+					}
+				}
+
+				$matches  = SiteOrigin_Panels_Layout_Update_Unchanged::match( $incoming, $baseline, $object_keys );
+				$restored = SiteOrigin_Panels_Layout_Update_Unchanged::restore( $incoming, $baseline, $matches );
+				foreach ( $restored as $key => $widget ) {
+					$snapshots[ $key ] = SiteOrigin_Panels_Layout_Update_Pre_Write::detach( $widget );
+				}
+			}
+
+			$old_widgets = ! empty( $old_widgets ) ? $old_widgets : false;
+		}
+
+		if ( ! empty( $panels_data['widgets'] ) && is_array( $panels_data['widgets'] ) ) {
+			// Process only the widgets that did not match, then write every
+			// result back at its own key, so the list keeps its keys and order.
+			$processed = $admin->process_raw_widgets( array_diff_key( $panels_data['widgets'], $restored ), $old_widgets, false );
+			foreach ( $processed as $key => $widget ) {
+				$panels_data['widgets'][ $key ] = $widget;
+			}
+			foreach ( $restored as $key => $widget ) {
+				$panels_data['widgets'][ $key ] = $widget;
+			}
+		} else {
+			$panels_data['widgets'] = $admin->process_raw_widgets(
+				! empty( $panels_data['widgets'] ) ? $panels_data['widgets'] : array(),
+				$old_widgets,
+				false
+			);
+		}
 
 		// Sidebars-emulator parity (admin.php save_post): generate sidebar widget IDs
 		// when the setting is on, between sanitize passes.
 		if ( siteorigin_panels_setting( 'sidebars-emulator' ) ) {
 			$panels_data['widgets'] = SiteOrigin_Panels_Sidebars_Emulator::single()->generate_sidebar_widget_ids( $panels_data['widgets'], $post_id );
+
+			// A kept widget may carry the IDs this call wrote, and no others.
+			foreach ( $restored as $key => $widget ) {
+				if ( isset( $panels_data['widgets'][ $key ] ) && is_array( $panels_data['widgets'][ $key ] ) ) {
+					$emulator[ $key ] = SiteOrigin_Panels_Layout_Update_Pre_Write::detach( SiteOrigin_Panels_Layout_Update_Unchanged::emulator_values( $panels_data['widgets'][ $key ] ) );
+				}
+			}
 		}
 
 		$panels_data = SiteOrigin_Panels_Styles_Admin::single()->sanitize_all( $panels_data );
@@ -414,19 +492,46 @@ class SiteOrigin_Panels_Abilities {
 		// Apply the same public pre-save filter save_post applies, so third-party
 		// pre-save transforms run on ability writes too.
 		$panels_data = apply_filters( 'siteorigin_panels_data_pre_save', $panels_data, $post, $post_id );
+		// A pre-save callback can write a style that is not an array; the builder cannot load one.
+		$panels_data = SiteOrigin_Panels_Styles_Admin::single()->remove_invalid_styles( $panels_data );
 
-		// Unconditional kses floor for the AI meta write (Audit #1 fix 1b): the
-		// whole write is AI-originated, and AI output is prompt-injectable no
-		// matter whose credential carries the request — the author's
-		// unfiltered_html capability must not exempt it. Applied AFTER sanitize
-		// and the pre-save filter (widget update() output is what persists;
-		// filter-injected content is floored too), directly at this call site:
-		// nothing signs meta, so no chokepoint flag is involved. Classic render
-		// trusts stored meta, which makes this write-time floor the only floor
-		// this surface gets.
+		// The kses floor for the AI meta write: AI output is prompt-injectable no
+		// matter whose credential carries the request, so the author's
+		// unfiltered_html capability does not exempt it. Every widget is floored
+		// except one that still equals the stored widget it was matched to; that
+		// widget is stored as its stored value. Applied after sanitize and the
+		// pre-save filter, so filter-injected content is floored too. Classic
+		// render trusts stored meta, which makes this write-time floor the only
+		// floor this surface gets.
+		SiteOrigin_Panels_Layout_Update_Unchanged::assert_walkable( $panels_data );
 		if ( ! empty( $panels_data['widgets'] ) ) {
-			$panels_data['widgets'] = SiteOrigin_Panels_Admin::kses_deep( $panels_data['widgets'] );
+			$panels_data['widgets'] = SiteOrigin_Panels_Layout_Update_Unchanged::floor( $panels_data['widgets'], $snapshots, $emulator );
 		}
+
+		// The same structural rule an editor save applies, on the final layout,
+		// so a reference changed by the pre-save filter is checked too. A layout
+		// the builder cannot load is not stored. A layout with no widgets and no
+		// rows is the clear request; it takes the delete branch below instead.
+		if (
+			( ! empty( $panels_data['widgets'] ) || ! empty( $panels_data['grids'] ) ) &&
+			SiteOrigin_Panels_Admin::validate_layout_structure( $panels_data ) === null
+		) {
+			return array(
+				'post_id' => $post_id,
+				'updated' => false,
+				'source'  => 'unsupported',
+				'message' => __( 'The layout was not saved because the builder cannot load it. A layout needs grids and grid_cells lists. Each grid_cells entry needs a numeric grid that points at an existing row. Each widget needs a numeric panels_info.grid and panels_info.cell that point at an existing row and cell. The layout-get ability returns layouts in this shape.', 'siteorigin-panels' ),
+			);
+		}
+
+		// What is stored holds no reference that a filter kept, so a listener
+		// cannot reach it through one.
+		$panels_data = SiteOrigin_Panels_Layout_Update_Pre_Write::detach( $panels_data );
+
+		// The final layout: let an add-on stop the write before anything is
+		// stored, deleted or rendered. Throws SiteOrigin_Panels_Layout_Update_Aborted,
+		// which layout_update() turns into its WP_Error result.
+		SiteOrigin_Panels_Layout_Update_Pre_Write::run( $panels_data, $post_id, 'meta', null );
 
 		// Empty-layout parity (admin.php save_post): a layout with no widgets and no
 		// grids means "clear the layout" — delete the meta rather than storing an
@@ -605,8 +710,9 @@ class SiteOrigin_Panels_Abilities {
 	 * block.
 	 *
 	 * §3: the incoming layout is routed through the compat save CHOKEPOINT
-	 * (SiteOrigin_Panels_Compat_Layout_Block::sanitize_block_untrusted()) — the
-	 * SAME path every Layout Block save uses: the
+	 * (SiteOrigin_Panels_Compat_Layout_Block::sanitize_block_for_layout_update(),
+	 * which wraps sanitize_block_untrusted()) — the SAME path every Layout Block
+	 * save uses: the
 	 * `siteorigin_panels_ai_block_layout_pre_save` filter, strict sanitize
 	 * (process_raw_widgets + sanitize_all), and the kses floor FORCED regardless
 	 * of the credential's `unfiltered_html` capability (AI output is
@@ -615,6 +721,12 @@ class SiteOrigin_Panels_Abilities {
 	 * wp_insert_post_data safety net recognizes the block as already sanitized
 	 * this request via the request-local memo in sanitize_block() and skips the
 	 * second pass, so widget update() never runs twice per write.
+	 *
+	 * Inside that save, the chokepoint settles the layout into the form the post
+	 * update stores, then fires the `siteorigin_panels_layout_update_pre_write`
+	 * hook once for the target block, before its render. An abort throws
+	 * SiteOrigin_Panels_Layout_Update_Aborted up to layout_update(), so
+	 * wp_update_post() never runs.
 	 *
 	 * NOTE for premium-addon authors (layered transforms): because the write
 	 * goes through the chokepoint, any consumer hooked to
@@ -632,6 +744,8 @@ class SiteOrigin_Panels_Abilities {
 	 *                      'layout_block_unsupported' when the compat chokepoint class
 	 *                      is unavailable, or 'block_write_failed' when the post update
 	 *                      did not persist.
+	 *
+	 * @throws SiteOrigin_Panels_Layout_Update_Aborted When the pre-write hook stops the write.
 	 */
 	protected function write_block_layout( $post, $block_index, $panels_data ) {
 		$qualifying = $this->qualifying_block_layouts( $post );
@@ -662,11 +776,15 @@ class SiteOrigin_Panels_Abilities {
 		// blocks untouched.
 		// Coerce object/scalar widget entries to arrays so none slips past the
 		// sanitizer inside the chokepoint (see normalize_widget_entries()).
-		$panels_data = $this->normalize_widget_entries( $panels_data );
+		$object_keys = array();
+		$panels_data = $this->normalize_widget_entries( $panels_data, $object_keys );
 
 		$blocks = parse_blocks( $post->post_content );
+		// The raw stored layout of this block, not the read-filtered one, is
+		// what an unchanged widget must equal.
+		$stored = isset( $blocks[ $target_key ]['attrs']['panelsData'] ) ? $blocks[ $target_key ]['attrs']['panelsData'] : null;
 		$blocks[ $target_key ]['attrs']['panelsData'] = $panels_data;
-		$blocks[ $target_key ] = SiteOrigin_Panels_Compat_Layout_Block::single()->sanitize_block_untrusted( $blocks[ $target_key ] );
+		$blocks[ $target_key ] = SiteOrigin_Panels_Compat_Layout_Block::single()->sanitize_block_for_layout_update( $blocks[ $target_key ], $post->ID, $block_index, $stored, $object_keys );
 
 		// wp_update_post()/wp_insert_post() run wp_unslash() on their input, so the
 		// content MUST be slashed first — otherwise the backslash in every JSON
@@ -695,7 +813,7 @@ class SiteOrigin_Panels_Abilities {
 	 * Authorization, not just authentication: the caller must be able to edit the
 	 * target post to read its layout (mirrors the read REST route).
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.38.0
 	 * @api
 	 *
 	 * @param array $input Ability input — expects post_id.
@@ -721,7 +839,7 @@ class SiteOrigin_Panels_Abilities {
 	 * Returns the SAME { post_id, source, layouts } shape as the read REST route
 	 * by delegating to the shared reader, so REST and ability consumers never drift.
 	 *
-	 * @since {NEXT_VERSION}
+	 * @since 2.38.0
 	 * @api
 	 *
 	 * @param array $input Ability input — expects post_id.

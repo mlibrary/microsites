@@ -1,10 +1,10 @@
 === SiteOrigin Widgets Bundle ===
 Tags: widgets, blocks, contact form, blog, slider
-Requires at least: 4.2
-Tested up to: 7.0
+Requires at least: 6.6
+Tested up to: 7.1
 Requires PHP: 7.0.0
-Stable tag: 1.74.2
-Build time: 2026-07-24T11:28:37+01:00
+Stable tag: 1.77.0
+Build time: 2026-11-23T19:34:23+00:00
 License: GPLv3 or later
 Contributors: gpriday, braam-genis, alexgso
 Donate link: https://siteorigin.com/downloads/premium/
@@ -108,6 +108,61 @@ SiteOrigin Premium includes access to our professional email support service, pe
 The Widgets Bundle global interface is available at Plugins > SiteOrigin Widgets. Widgets can be enabled or disabled as needed. If a widget offers global settings, you can access those via the Settings button next to each applicable widget.
 
 == Changelog ==
+
+= 1.77.0 - 23 November 2026 =
+* Customizer: Added support for the SiteOrigin Widget Block in Customizer widget areas, with editing, preview and save, and kept each widget's generated stylesheet and plain title through an edit.
+* Testimonials: Added Name and Location color settings, which also color their links, and named the color settings after their parts.
+* Contact Form: Added a Text color setting to the Container section.
+* Anything Carousel, Post Carousel: Strengthened how a carousel reads its settings, and limited Post Carousel load-more requests to the site's own host.
+* Google Maps: Fixed address, map name, marker Place and directions text being altered when the map settings were encoded, so the map shows the text as entered.
+* Google Maps: Kept the map settings valid when a marker's information contained an HTML entity.
+* Image Grid: Fixed a stray quote being added to every image's alt text.
+* Block Editor: Fixed the checkbox tick in widget forms not showing in the block editor, including in forced-colors mode.
+* Block Editor: Made the widget save bridge keep the editor's blocks and the saved content in step, without adding an extra edit or overwriting edits made during the save.
+* Block Editor: Stopped a widget preview marking its block as edited or holding up a save, and loaded each Widget Block form once per mount.
+* Widget Block: Built a block's stored markup on the server for templates, template parts and synced patterns, kept those saves working when a widget could not render, saved only the icon fonts a block uses, and rendered malformed stored data as empty values.
+* TinyMCE field: Kept the extra toolbar rows visible when a theme or plugin set wordpress_adv_hidden to false through tiny_mce_before_init.
+* Price Table: Fell back to the Atom theme when the stored theme name was not a plain name.
+* General: Raised the minimum required WordPress version to 6.6, which the Google Maps text decoding now needs.
+* General: Checked a widget template's path before loading it, so only templates inside the widget's own template folder load.
+* General: Kept a widget's generated stylesheet when Page Builder updates it, a Widget Block renders, or an editor loads its form or preview, removed it when a saved block no longer needs it, and cleared page caches when a stylesheet file is deleted.
+
+= 1.76.0 - 30 October 2026 =
+* Features: Added Space between icon and text and Space between title and text settings.
+* Price Table: Added a Fonts section to the design settings, with Font and Size settings for the title, subtitle, price, sale price, original price, period, features and button. Empty settings keep the current look.
+* Contact Form: Fixed required Checkboxes, Radio and multiple Select fields not showing their missing message when left empty.
+* Google Maps: Fixed a marker's Place field not working when its repeater item is added or expanded.
+* Widget Block: Kept the HTML anchor and additional CSS classes on save.
+* WPML: Added translation support for the Blog, Recent Posts and Lottie Player Widgets, and fields inside sections and sub-widgets in Widgets Bundle blocks now reach translators.
+* General: Strengthened the check on widget style values, and added a check on each stylesheet before it is compiled into CSS.
+* General: Kept long text in widget form selects clear of the dropdown arrow.
+* General: Centered the Select Content label in link fields on WordPress 7.1.
+* Developer: `sowb/widget-update` now keeps the stored value of fields it doesn't send.
+* Developer: Fixed `default_preset` not applying to new widgets, and `'palettes' => false` not hiding color palettes.
+* Developer: Fixed number fields ignoring a minimum or maximum of zero, Select2 fields dropping `input_css_classes`, and `multiple_media` fields using a string schema instead of an integer array.
+
+= 1.75.0 - 02 October 2026 =
+* Contact Form: Fixed Number field values being left out of the email. They are now listed under the field label with the other message fields.
+* Social Media Buttons: Added a check on network colors and class names before the button CSS is generated. A color that is not valid falls back to the default.
+* General: Added a check on widget style values before they are compiled into CSS. A value that is not valid is skipped and the widget default applies.
+* General: Refreshed the SiteOrigin Premium teasers in widget forms. Each teaser names a feature its addon adds, each widget has up to three, and new teasers cover the Contact Log, Cloudflare Turnstile, Image Shape, Anchor ID, Bulk Addresses, Related Posts, Lightbox Builder and Embed Blocker Addons.
+* General: Set Tested up to WordPress (WP) 7.1.
+* Developer: Added WordPress Abilities API support for WordPress 6.9 and later: `sowb/widget-list`, `sowb/widget-describe`, `sowb/widget-get` and `sowb/widget-update`. The update ability writes draft and pending posts only.
+* Developer: Added the read-only REST route `sowb/v1/posts/{id}/widgets`, which lists the Widgets Bundle blocks in a post.
+* Developer: Widget form teasers now honor the `siteorigin_premium_upgrade_teaser` filter, and teaser links include the `siteorigin_premium_affiliate_id` filter value.
+
+= 1.74.3 - 18 September 2026 =
+* General: Fixed saving a page failing with "Cannot access offset of type string on string" when a widget had a design or settings section stored as an empty string. Section, toggle and repeater fields now store an array when left empty, existing widgets are repaired on their next save, and the Hero, Anything Carousel, Testimonial, Layout Slider, Google Maps, Social Media Buttons and Price Table widgets read their settings safely.
+* Contact Form: Fixed a fatal error when a design section held a stored string instead of an array. Existing style hashes are kept, so generated CSS is not rebuilt on every site; the 1.74.3 beta.3 build regenerated it.
+* Editor: Fixed shortcodes being executed and stored when Page Builder copied a layout into the post content. Shortcodes now run only when the widget renders on the front end.
+* Widget Block: Fixed admin-authored rich content, such as iframes, being stripped for logged-out visitors.
+* Block Editor: Fixed the Open Builder button doing nothing when jQuery had not loaded in the editor canvas.
+* Block Editor: Fixed the icon picker not initializing in newly added or copied repeater items in the block editor canvas, and aligned color picker heights and palette swatch sizes with the editor.
+* Image: Fixed the Image Shape section storing an empty shape when enabled without choosing one, so the default Circle mask now renders, and widgets already saved that way render without a re-save.
+* Beaver Builder: Color fields fall back to a native color input when the WordPress color picker is not available.
+* General: Fixed a PHP 8.1 deprecation notice when a field used a single-argument sanitizer such as intval.
+* General: Generated CSS is no longer cleared when only translations or WordPress core are updated.
+* LiteSpeed Cache: Page and site purges use the LiteSpeed purge action, so they also work during plugin updates, cron and WP-CLI requests where a response header is dropped.
 
 = 1.74.2 - 23 July 2026 =
 * Post Carousel: Fixed thumbnails collapsing when the Full image size was selected by falling back to the default box dimensions.

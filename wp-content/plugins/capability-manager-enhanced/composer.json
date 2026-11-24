@@ -25,16 +25,16 @@
   "minimum-stability": "stable",
   "prefer-stable": true,
   "require": {
-    "php": ">=7.2.5"
+    "php": ">=8.2"
   },
   "require-dev": {
-    "publishpress/dev-workspace": "^1.0"
+    "publishpress/dev-workspace": "^2.1.0"
   },
   "extra": {
     "plugin-name": "publishpress-capabilities",
     "plugin-slug": "capsman-enhanced",
     "plugin-folder": "capability-manager-enhanced",
-    "version-constant": "PUBLISHPRESS_CAPS_VERSION",
+    "version-constant": "CAPSMAN_VERSION",
     "plugin-lang-domain": "capability-manager-enhanced",
     "plugin-github-repo": "publishpress/publishpress-capabilities",
     "plugin-composer-package": "publishpress/publishpress-capabilities"

@@ -1,10 +1,10 @@
 === Page Builder by SiteOrigin ===
 Tags: page builder, website builder, responsive design, drag and drop, visual editor
-Requires at least: 4.7
-Tested up to: 7.0
+Requires at least: 5.9
+Tested up to: 7.1
 Requires PHP: 7.0.0
-Stable tag: 2.36.0
-Build time: 2026-08-04T14:06:44+01:00
+Stable tag: 2.38.0
+Build time: 2026-10-19T23:00:07+01:00
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl.html
 Donate link: https://siteorigin.com/downloads/premium/
@@ -120,6 +120,41 @@ Page Builder is compatible with the vast majority of third-party plugins and wid
 SiteOrigin offers a single premium plugin that enhances and extends Page Builder, the Widgets Bundle, SiteOrigin CSS and all of our free themes. Find out more about [SiteOrigin Premium](https://siteorigin.com/downloads/premium/) and the powerful addons it offers.
 
 == Changelog ==
+
+= 2.38.0 – 19 October 2026 =
+* Live Editor: Fixed the preview on WordPress 7.1, where rows and widgets couldn't be highlighted or clicked to edit.
+* Live Editor: Added a message with a Retry button when the preview is blocked or doesn't load within 30 seconds.
+* Live Editor: Moving rows and widgets, resizing columns, and editing Text and Custom HTML widgets now update the preview without a full reload.
+* Rows: Kept stretched rows at full width while the page loads, including on Layout Block pages and for layouts in widget areas.
+* Layouts: Printed the CSS for layouts first rendered from `wp_footer`, such as off-canvas panels and popups.
+* History: Fixed restoring the Original entry, which could empty the layout.
+* Welcome: The Get More Features section now follows the Upgrade Teaser setting and the `siteorigin_premium_upgrade_teaser` filter.
+* Layouts: Kept the stored content of unchanged widgets during `siteorigin-panels/layout-update`, preserving embeds and other advanced content when another widget changes.
+* Layout Block: Refused `siteorigin-panels/layout-update` writes that would strip content from unchanged widgets for users who cannot save unfiltered HTML.
+* Layouts: Accepted `block_index: null` from `siteorigin-panels/layout-get` when updating classic layouts.
+* Post Loop: Hardened post visibility checks so the widget only shows posts the viewer can read. Reported by Karthik (WPScan).
+* Builder: Hardened widget description rendering while keeping encoded characters readable. Reported by Mike Gozdiskowski (WPScan).
+* Developer: Added the `siteorigin_panels_live_editor_swap_widgets` filter, which lists the widgets the Live Editor may update in place.
+
+= 2.37.0 – 04 October 2026 =
+* Layouts: Validated the layout structure before an ability update, and standardized the identifiers used in generated CSS selectors so unusual values can't affect page styling.
+* Layouts: Limited direct changes to stored layout data to users who can post unfiltered HTML, to harden against stored cross-site scripting.
+* Settings: Fixed a PHP warning on every page when a theme declares Page Builder support without settings.
+* Admin: Refreshed the SiteOrigin Premium suggestions and added the Landing Page, Custom Layouts, Lightbox Builder, Custom Palette and Page Background Addons.
+* Developer: Added the `siteorigin_panels_layout_update_pre_write` filter, which can stop a `siteorigin-panels/layout-update` write before it is stored, and made the layout abilities available to MCP clients.
+
+= 2.36.1 – 18 September 2026 =
+* Builder: Fixed a widget being dropped from the layout when it was dragged into a different row or column.
+* Builder: Kept the stored layout when it fails to load in the editor. The builder locks with a notice, and updating the page no longer replaces the layout with an incomplete one.
+* Builder: Refused to save malformed layout data, so a bad submission never clears the stored layout.
+* Styles: Removed empty row, cell, and widget styles on save, so layouts affected by an earlier version of the SiteOrigin Premium Toggle Visibility addon load again.
+* Block Editor: Fixed row and widget sorting, the media picker, dialog control styling, and list markers inside the block editor canvas.
+* Layout Block: Kept ampersands in widget query strings when saved by users without the unfiltered HTML capability.
+* Copy Content: Shortcode handling for the post content mirror now lives in the Widgets Bundle Editor widget. The global shortcode change tested in 2.36.1-beta.2 is not in this release.
+* Sidebars Emulator: Stripped the WPML URL prefix rather than the language code, so emulated sidebars register on sites with custom language directories.
+* Polylang: Hardened how translation term data is read.
+* Developer: Registered the `siteorigin-panels/layout-get` ability as read-only, so it is called with GET and advertised as non-mutating.
+* Updated the WordPress Tested up to tag to 7.1.
 
 = 2.36.0 – 04 August 2026 =
 * Import: Limited how many times an uploaded layout file is decoded, and rejected uploads that don't contain a valid layout.

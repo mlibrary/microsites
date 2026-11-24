@@ -539,7 +539,7 @@ if (!function_exists('ppc_roles_login_redirect')) {
                     && !empty($role_option['referer_redirect']) && (int) $role_option['referer_redirect'] > 0
                 ) {
                     // phpcs:ignore WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE
-                    $redirect_url = (!empty(get_option('cme_role_same_page_redirect_cookie')) && !empty($_COOKIE['ppc_last_visited_page'])) ? $_COOKIE['ppc_last_visited_page'] : wp_get_referer();
+                    $redirect_url = (!empty(get_option('cme_role_same_page_redirect_cookie')) && !empty($_COOKIE['ppc_last_visited_page'])) ? wp_unslash($_COOKIE['ppc_last_visited_page']) : wp_get_referer();
                     if (!empty($redirect_url)) {
                         //referer url redirect
                         $redirect_to = esc_url_raw($redirect_url);
@@ -598,7 +598,7 @@ if (!function_exists('ppc_roles_woocommerce_login_redirect')) {
                     && !empty($role_option['referer_redirect']) && (int) $role_option['referer_redirect'] > 0
                 ) {
                     // phpcs:ignore WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___COOKIE
-                    $redirect_url = (!empty(get_option('cme_role_same_page_redirect_cookie')) && !empty($_COOKIE['ppc_last_visited_page'])) ? $_COOKIE['ppc_last_visited_page'] : wp_get_referer();
+                    $redirect_url = (!empty(get_option('cme_role_same_page_redirect_cookie')) && !empty($_COOKIE['ppc_last_visited_page'])) ? wp_unslash($_COOKIE['ppc_last_visited_page']) : wp_get_referer();
                     if (!empty($redirect_url)) {
                         //referer url redirect
                         $redirect_to = esc_url_raw($redirect_url);
@@ -884,7 +884,7 @@ if (!function_exists('pp_capabilities_pro_sidebox')) {
                         <a class="advert-link" href="https://wordpress.org/plugins/capability-manager-enhanced/"
                             target="_blank">
                             <?php echo esc_html__('Request Support', 'capability-manager-enhanced'); ?>
-                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" class="linkIcon">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" class="linkIcon" aria-hidden="true" focusable="false">
                                 <path
                                     d="M18.2 17c0 .7-.6 1.2-1.2 1.2H7c-.7 0-1.2-.6-1.2-1.2V7c0-.7.6-1.2 1.2-1.2h3.2V4.2H7C5.5 4.2 4.2 5.5 4.2 7v10c0 1.5 1.2 2.8 2.8 2.8h10c1.5 0 2.8-1.2 2.8-2.8v-3.6h-1.5V17zM14.9 3v1.5h3.7l-6.4 6.4 1.1 1.1 6.4-6.4v3.7h1.5V3h-6.3z">
                                 </path>
@@ -895,7 +895,7 @@ if (!function_exists('pp_capabilities_pro_sidebox')) {
                         <?php echo esc_html__('Detailed documentation is also available on the plugin website.', 'capability-manager-enhanced'); ?>
                         <a class="advert-link" href="https://publishpress.com/docs-category/cme/" target="_blank">
                             <?php echo esc_html__('View Knowledge Base', 'capability-manager-enhanced'); ?>
-                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" class="linkIcon">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" class="linkIcon" aria-hidden="true" focusable="false">
                                 <path
                                     d="M18.2 17c0 .7-.6 1.2-1.2 1.2H7c-.7 0-1.2-.6-1.2-1.2V7c0-.7.6-1.2 1.2-1.2h3.2V4.2H7C5.5 4.2 4.2 5.5 4.2 7v10c0 1.5 1.2 2.8 2.8 2.8h10c1.5 0 2.8-1.2 2.8-2.8v-3.6h-1.5V17zM14.9 3v1.5h3.7l-6.4 6.4 1.1 1.1 6.4-6.4v3.7h1.5V3h-6.3z">
                                 </path>
@@ -1249,6 +1249,8 @@ if (!is_admin()) {
 
                 $disabled_nav_menu_array = array_filter(explode(", ", $disabled_item_ids));
 
+                update_meta_cache('post', wp_list_pluck($items, 'ID'));
+
                 foreach ($items as $key => $item) {
 
                     $item_parent = get_post_meta($item->ID, '_menu_item_menu_item_parent', true);
@@ -1564,7 +1566,9 @@ if (!is_admin()) {
                     $taxonomy_id = get_queried_object()->term_id;
                     $taxonnomy_type = get_queried_object()->taxonomy;
                     $option_object = $taxonomy_id . '_' . $taxonnomy_type;
-                    if (in_array($option_object, $disabled_nav_menu_array)) {
+                    //translated terms are restricted through their default-language original
+                    $original_option_object = pp_capabilities_default_language_object_id($taxonomy_id, $taxonnomy_type) . '_' . $taxonnomy_type;
+                    if (in_array($option_object, $disabled_nav_menu_array) || in_array($original_option_object, $disabled_nav_menu_array)) {
                         $ppc_nav_menu_restricted = true;
                         pp_capabilities_nav_menu_access_denied();
                     }
@@ -1572,10 +1576,14 @@ if (!is_admin()) {
 
                 //post, page, cpt check
                 if (is_singular()) {
-                    $post_type = get_post_type();
-                    $post_id = get_the_ID();
+                    //get_the_ID() is empty while the main query is parsed, so fall back to the queried object
+                    $post_id = get_the_ID() ? get_the_ID() : get_queried_object_id();
+                    $post_type = get_post_type($post_id);
                     $option_object = $post_id . '_' . $post_type;
-                    if (in_array($option_object, $disabled_nav_menu_array)) {
+                    //translated posts are restricted through their default-language original
+                    $original_post_id = pp_capabilities_default_language_object_id($post_id, $post_type);
+                    $original_option_object = $original_post_id . '_' . $post_type;
+                    if (in_array($option_object, $disabled_nav_menu_array) || in_array($original_option_object, $disabled_nav_menu_array)) {
                         $ppc_nav_menu_restricted = true;
                         pp_capabilities_nav_menu_access_denied();
                     }
@@ -1585,7 +1593,23 @@ if (!is_admin()) {
 
                 if (!empty($fse_blocked_nav_links)) {
                     //restrict access to url
-                    if (in_array(pp_capabilities_current_url(), $fse_blocked_nav_links)) {
+                    $current_urls = [pp_capabilities_current_url()];
+                    //translated posts are restricted through their default-language original's URL
+                    if (is_singular()) {
+                        $current_post_id = get_the_ID() ? (int) get_the_ID() : (int) get_queried_object_id();
+                        $original_post_id = pp_capabilities_default_language_object_id($current_post_id, get_post_type($current_post_id));
+                        if ($original_post_id && $original_post_id !== $current_post_id) {
+                            $original_url = get_permalink($original_post_id);
+                            $default_language = apply_filters('wpml_default_language', null);
+                            if ($original_url && $default_language) {
+                                $original_url = apply_filters('wpml_permalink', $original_url, $default_language);
+                            }
+                            if ($original_url) {
+                                $current_urls[] = $original_url;
+                            }
+                        }
+                    }
+                    if (array_intersect($current_urls, $fse_blocked_nav_links)) {
                         $ppc_nav_menu_restricted = true;
                         pp_capabilities_nav_menu_access_denied();
                     }
@@ -1648,6 +1672,40 @@ if (!function_exists('pp_capabilities_nav_link_selector')) {
 
 
 /**
+ * Get the ID of an object's original in the site's default language.
+ *
+ * Restrictions are saved for the default-language object, so translations
+ * (e.g. WPML) are mapped back to it. Returns the same ID when no
+ * translation plugin is active or the object has no default-language original.
+ *
+ * @param integer $object_id Post or term ID.
+ * @param string  $type      Post type or taxonomy.
+ *
+ * @return integer
+ */
+if (!function_exists('pp_capabilities_default_language_object_id')) {
+    function pp_capabilities_default_language_object_id($object_id, $type)
+    {
+        $object_id = (int) $object_id;
+
+        if (!$object_id || !$type || !has_filter('wpml_object_id')) {
+            return $object_id;
+        }
+
+        $default_language = apply_filters('wpml_default_language', null);
+
+        if (empty($default_language)) {
+            return $object_id;
+        }
+
+        $original_id = (int) apply_filters('wpml_object_id', $object_id, $type, true, $default_language);
+
+        return $original_id ? $original_id : $object_id;
+    }
+}
+
+
+/**
  * Get current page URL
  *
  * @return string
@@ -1656,7 +1714,7 @@ if (!function_exists('pp_capabilities_current_url')) {
     function pp_capabilities_current_url()
     {
         if (!empty($_SERVER['HTTP_HOST']) && !empty($_SERVER['REQUEST_URI'])) {
-            return esc_url_raw((isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? "https" : "http") . "://" . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI']);
+            return esc_url_raw((isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? "https" : "http") . "://" . wp_unslash($_SERVER['HTTP_HOST']) . wp_unslash($_SERVER['REQUEST_URI']));
         } else {
             return home_url('');
         }

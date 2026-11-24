@@ -168,6 +168,7 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 			$form_options = $this->modify_form( $this->form_options );
 		}
 
+		$instance = $this->normalize_container_values( $form_options, $instance );
 		$instance = $this->modify_instance( $instance );
 
 		// Filter the instance
@@ -211,9 +212,32 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 		}
 
 		if ( ! method_exists( $this, 'get_html_content' ) ) {
-			$template_file = siteorigin_widget_get_plugin_dir_path( $this->id_base ) . $this->get_template_dir( $instance ) . '/' . $this->get_template_name( $instance ) . '.php';
-			$template_file = apply_filters( 'siteorigin_widgets_template_file_' . $this->id_base, $template_file, $instance, $this );
-			$template_file = realpath( $template_file );
+			$template_dir = siteorigin_widget_get_plugin_dir_path( $this->id_base ) . $this->get_template_dir( $instance );
+			$template_file = $template_dir . '/' . $this->get_template_name( $instance ) . '.php';
+
+			// The template name can come from widget settings, so a template path is only
+			// passed to the filter if it stays inside the template folder, or is missing and
+			// has no `..` segment.
+			$real_template_file = realpath( $template_file );
+
+			if ( $real_template_file !== false ) {
+				$real_template_dir = realpath( $template_dir );
+				// realpath() returns native separators, so the paths are compared as returned:
+				// on Unix a backslash is part of a folder name, not a separator.
+				$template_allowed = $real_template_dir !== false && strpos(
+					$real_template_file,
+					rtrim( $real_template_dir, DIRECTORY_SEPARATOR ) . DIRECTORY_SEPARATOR
+				) === 0;
+			} else {
+				$template_allowed = ! preg_match( '#(?:^|/)\.\.[. ]*(?:/|$)#', wp_normalize_path( $template_file ) );
+			}
+
+			if ( $template_allowed ) {
+				$template_file = apply_filters( 'siteorigin_widgets_template_file_' . $this->id_base, $template_file, $instance, $this );
+				$template_file = ! empty( $template_file ) ? realpath( $template_file ) : false;
+			} else {
+				$template_file = false;
+			}
 
 			// Don't accept non PHP files
 			if ( substr( $template_file, -4 ) != '.php' ) {
@@ -395,6 +419,69 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 	}
 
 	/**
+	 * Replace every container value (section, toggle, widget, repeater, and
+	 * each repeater row) that is stored as an empty string with an empty
+	 * array, so widget code that reads into a container never dereferences a
+	 * string. Earlier versions stored '' for a container that was absent from
+	 * the submitted instance, and that shape persists in saved data.
+	 *
+	 * Only '' is touched: no key is added, no default applied, and no value
+	 * of any other type changed, so an instance without an empty-string
+	 * container comes back identical. Runs no callbacks; a widget field's
+	 * own form is not walked, because the sub-widget normalises its own
+	 * instance when it renders or saves.
+	 */
+	protected function normalize_container_values( $form, $instance, $level = 0 ) {
+		if ( $level > 10 || ! is_array( $instance ) || ! is_array( $form ) ) {
+			return $instance;
+		}
+
+		foreach ( $form as $id => $field ) {
+			if (
+				! is_array( $field ) ||
+				! isset( $field['type'] ) ||
+				! isset( $instance[ $id ] )
+			) {
+				continue;
+			}
+
+			if ( $field['type'] === 'repeater' ) {
+				if ( $instance[ $id ] === '' ) {
+					$instance[ $id ] = array();
+				}
+
+				if ( is_array( $instance[ $id ] ) ) {
+					foreach ( $instance[ $id ] as $i => $row ) {
+						if ( $row === '' ) {
+							$instance[ $id ][ $i ] = array();
+						}
+
+						$instance[ $id ][ $i ] = $this->normalize_container_values(
+							$field['fields'] ?? array(),
+							$instance[ $id ][ $i ],
+							$level + 1
+						);
+					}
+				}
+			} elseif ( $field['type'] === 'section' || $field['type'] === 'toggle' ) {
+				if ( $instance[ $id ] === '' ) {
+					$instance[ $id ] = array();
+				}
+
+				$instance[ $id ] = $this->normalize_container_values(
+					$field['fields'] ?? array(),
+					$instance[ $id ],
+					$level + 1
+				);
+			} elseif ( $field['type'] === 'widget' && $instance[ $id ] === '' ) {
+				$instance[ $id ] = array();
+			}
+		}
+
+		return $instance;
+	}
+
+	/**
 	 * Add default values to the instance.
 	 */
 	public function add_defaults( $form, $instance = array(), $level = 0 ) {
@@ -512,6 +599,12 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 			$form_options = $this->get_form( $form_type );
 		}
 
+		// A new widget has no saved values, other than the keys that page builders and this form add.
+		$is_new_instance = is_array( $instance ) ?
+			empty( array_diff_key( $instance, array_flip( array( 'panels_info', '_sow_form_id', '_sow_form_timestamp' ) ) ) ) :
+			empty( $instance );
+
+		$instance = $this->normalize_container_values( $form_options, $instance );
 		$instance = $this->modify_instance( $instance );
 		$instance = $this->add_defaults( $form_options, $instance );
 
@@ -542,7 +635,9 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 		?>
 		<div class="siteorigin-widget-form siteorigin-widget-form-main siteorigin-widget-form-main-<?php echo esc_attr( $class_name ); ?>"
 			 id="<?php echo $form_id; ?>" data-class="<?php echo esc_attr( $this->widget_class ); ?>"
-			 data-id-base="<?php echo esc_attr( $this->id_base ); ?>" style="display: none">
+			 data-id-base="<?php echo esc_attr( $this->id_base ); ?>"
+			 <?php if ( $is_new_instance ) { ?>data-new-instance="1"<?php } ?>
+			 style="display: none">
 			<?php
 			$this->display_teaser_message();
 		/* @var $field_factory SiteOrigin_Widget_Field_Factory */
@@ -609,6 +704,7 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 	 */
 	public function display_teaser_message() {
 		if (
+			$this->display_siteorigin_premium_teaser() &&
 			method_exists( $this, 'get_form_teaser' ) &&
 			( $teaser = $this->get_form_teaser() )
 		) {
@@ -657,6 +753,49 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 	public function display_siteorigin_premium_teaser() {
 		return apply_filters( 'siteorigin_premium_upgrade_teaser', true ) &&
 			! defined( 'SITEORIGIN_PREMIUM_VERSION' );
+	}
+
+	/**
+	 * Get the SiteOrigin Premium URL, optionally featuring an addon.
+	 *
+	 * Adds the affiliate ID from the `siteorigin_premium_affiliate_id` filter,
+	 * the same way Page Builder does.
+	 *
+	 * @param string $featured_addon The addon to feature, e.g. `plugin/tabs`.
+	 *
+	 * @return string The unescaped URL.
+	 */
+	public static function premium_url( $featured_addon = '' ) {
+		$url = 'https://siteorigin.com/downloads/premium/?featured_plugin=so-widgets-bundle';
+
+		if ( ! empty( $featured_addon ) ) {
+			$url = add_query_arg( 'featured_addon', urlencode( $featured_addon ), $url );
+		}
+
+		$ref = apply_filters( 'siteorigin_premium_affiliate_id', '' );
+
+		if ( ! empty( $ref ) ) {
+			$url = add_query_arg( 'ref', urlencode( $ref ), $url );
+		}
+
+		return $url;
+	}
+
+	/**
+	 * Build a teaser message with a link to SiteOrigin Premium.
+	 *
+	 * @param string $message        A translated message with two `%s` placeholders
+	 *                               that wrap the link text.
+	 * @param string $featured_addon The addon to feature, e.g. `plugin/tabs`.
+	 *
+	 * @return string The teaser message HTML.
+	 */
+	public function premium_teaser( $message, $featured_addon = '' ) {
+		return sprintf(
+			$message,
+			'<a href="' . esc_url( self::premium_url( $featured_addon ) ) . '" target="_blank" rel="noopener noreferrer">',
+			'</a>'
+		);
 	}
 
 	public function scripts_loading_message() {
@@ -795,6 +934,35 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 	}
 
 	/**
+	 * Whether the next update() call leaves the stored instance's stylesheet
+	 * in place. Set by update_without_saving().
+	 *
+	 * @var bool
+	 */
+	private $keep_stylesheet = false;
+
+	/**
+	 * Run an instance through update() to clean it, where nothing is being
+	 * saved. update() deletes the instance's stylesheet so that a save is
+	 * followed by fresh CSS; a form load or a preview saves nothing, and the
+	 * stylesheet may be linked by a page that is live, so it is kept.
+	 *
+	 * @param array $instance The instance to clean.
+	 *
+	 * @return array|void The cleaned instance.
+	 */
+	public function update_without_saving( $instance ) {
+		$this->keep_stylesheet = true;
+
+		try {
+			return $this->update( $instance, $instance );
+		} finally {
+			// A subclass's update() may return without reaching this class's.
+			$this->keep_stylesheet = false;
+		}
+	}
+
+	/**
 	 * Update the widget instance.
 	 *
 	 * @param array  $new_instance
@@ -804,9 +972,24 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 	 * @return array|void
 	 */
 	public function update( $new_instance, $old_instance, $form_type = 'widget' ) {
+		// update_without_saving() asks for the stylesheet to be kept for one
+		// call. The request is taken here, before anything else runs, so an
+		// update() started from inside this one does not inherit it.
+		$keep_stylesheet = $this->keep_stylesheet;
+		$this->keep_stylesheet = false;
+
 		if ( ! class_exists( 'SiteOrigin_Widgets_Color_Object' ) ) {
 			require plugin_dir_path( __FILE__ ) . 'inc/color.php';
 		}
+
+		// Page Builder marks every instance it sends with panels_info, and
+		// gives no other sign that it is the caller. This is read before the
+		// instance is migrated, sanitized or filtered, so nothing later in
+		// this method can change the answer. Without Page Builder the marker
+		// means nothing.
+		$from_page_builder = class_exists( 'SiteOrigin_Panels' ) &&
+			is_array( $new_instance ) &&
+			! empty( $new_instance['panels_info'] );
 
 		if ( $form_type == 'widget' ) {
 			if ( empty( $this->form_options ) ) {
@@ -833,6 +1016,7 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 			// current declared fields. modify_instance() implementations are
 			// isset/empty-guarded no-ops on already-current instances, so
 			// this is safe to run on every save.
+			$new_instance = $this->normalize_container_values( $form_options, $new_instance );
 			$new_instance = $this->modify_instance( $new_instance );
 
 			$new_instance = $this->update_fields(
@@ -842,9 +1026,29 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 			);
 		}
 
-		// Remove the old CSS, it'll be regenerated on page load.
-		if ( $form_type == 'widget' ) {
-			$this->delete_css( $this->modify_instance( $old_instance ) );
+		// Remove the old CSS, it'll be regenerated on page load. The stored
+		// instance is read here without add_defaults(), so its containers are
+		// normalised first for the same reason they are before sanitizing.
+		// The CSS stays where nothing is being saved: a block render, and a
+		// call made through update_without_saving(). It also stays for an
+		// instance from Page Builder. Where Page Builder found the stored
+		// widget, it passes that copy without panels_info, and the name has no
+		// post ID: it is a stylesheet other widgets with the same settings may
+		// link, so it is kept. Where it found none, it passes the incoming
+		// widget as the stored copy too. A stylesheet's name carries a hash of
+		// the widget's settings, so a changed widget links a new stylesheet
+		// either way.
+		if (
+			$form_type == 'widget' &&
+			empty( $GLOBALS['SITEORIGIN_WIDGET_BLOCK_RENDER'] ) &&
+			! $keep_stylesheet &&
+			! $from_page_builder
+		) {
+			$this->delete_css(
+				$this->modify_instance(
+					$this->normalize_container_values( $form_options, $old_instance )
+				)
+			);
 		}
 
 		if ( $new_instance !== $old_instance ) {
@@ -1003,6 +1207,10 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 			require plugin_dir_path( __FILE__ ) . 'inc/less-functions.php';
 		}
 
+		if ( ! class_exists( 'SiteOrigin_Widgets_Less_Value_Guard' ) ) {
+			require plugin_dir_path( __FILE__ ) . 'inc/less-value-guard.php';
+		}
+
 		if ( !method_exists( $this, 'get_less_content' ) ) {
 			$style_name = $this->get_style_name( $instance );
 
@@ -1036,13 +1244,37 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 		$less = apply_filters( 'siteorigin_widgets_less_vars_' . $this->id_base, $less, $vars, $instance, $this );
 
 		if ( ! empty( $vars ) ) {
+			$values = array();
+			$names = array();
+
 			foreach ( $vars as $name => $value ) {
 				// Ignore empty string, false and null values (but keep '0')
 				if ( $value === '' || $value === false || $value === null ) {
 					continue;
 				}
 
-				$less = preg_replace( '/\@' . preg_quote( $name ) . ' *\:.*?;/', '@' . $name . ': ' . $value . ';', $less );
+				$check = SiteOrigin_Widgets_Less_Value_Guard::check_variable( $value );
+
+				if ( $check !== true ) {
+					// Skip the value so the template default applies.
+					SiteOrigin_Widgets_Less_Value_Guard::refused( $this, $name, $check );
+					continue;
+				}
+
+				$values[ $name ] = $value;
+				$names[] = preg_quote( $name, '/' );
+			}
+
+			// One pass over the LESS, so a value is never searched for another
+			// variable's declaration. A callback keeps $ and \ in the value literal.
+			if ( ! empty( $values ) ) {
+				$less = preg_replace_callback(
+					'/\@(' . implode( '|', $names ) . ') *\:.*?;/',
+					function ( $matches ) use ( $values ) {
+						return '@' . $matches[1] . ': ' . $values[ $matches[1] ] . ';';
+					},
+					$less
+				);
 			}
 		}
 
@@ -1072,10 +1304,17 @@ abstract class SiteOrigin_Widget extends WP_Widget {
 			$compiler = apply_filters( 'siteorigin_widgets_less_compiler', $compiler, $instance, $this );
 
 			try {
+				// Checked here, after every filter, so it holds whatever compiler a filter supplies.
+				$check = SiteOrigin_Widgets_Less_Value_Guard::check_stylesheet( $less );
+
+				if ( $check !== true ) {
+					throw new Exception( sprintf( 'SiteOrigin Widgets: the LESS for %s was not compiled (%s).', $this->id_base, $check ) );
+				}
+
 				if ( method_exists( $compiler, 'compile' ) ) {
 					$css = @ $compiler->compile( $less );
 				}
-			} catch ( Exception $e ) {
+			} catch ( Throwable $e ) {
 				if ( defined( 'SITEORIGIN_WIDGETS_DEBUG' ) && SITEORIGIN_WIDGETS_DEBUG ) {
 					throw $e;
 				}

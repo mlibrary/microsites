@@ -1,3 +1,11 @@
+const sowbSerializeWidgetData = ( widgetData ) => {
+	try {
+		return JSON.stringify( widgetData || {} );
+	} catch ( error ) {
+		return null;
+	}
+};
+
 ( async function( blocks, i18n, element, components, blockEditor ) {
 
 	const el = element.createElement;
@@ -25,14 +33,6 @@
 			errorMessage = response.responseText;
 		}
 		return errorMessage;
-	};
-
-	const sowbSerializeWidgetData = ( widgetData ) => {
-		try {
-			return JSON.stringify( widgetData || {} );
-		} catch ( error ) {
-			return null;
-		}
 	};
 
 	// Certain widgets are excluded from the content check as
@@ -117,13 +117,6 @@
 			widgetPreviewHtml: null,
 		} );
 
-		const canLockPostSaving = typeof wp.data.select( 'core/editor' ) == 'object' &&
-			typeof wp.data.dispatch( 'core/editor' ) == 'object';
-
-		if ( canLockPostSaving ) {
-			wp.data.dispatch( 'core/editor' ).lockPostSaving();
-		}
-
 		/**
 		 * Check if the provided HTML contains any text or images.
 		 *
@@ -195,10 +188,10 @@
 					previewInitialized: false,
 				} );
 
-				props.setAttributes( {
-					widgetMarkup: widgetPreview.html,
-					widgetIcons: widgetPreview.widgetIcons,
-				} );
+
+				// The preview is only shown. It is not written to the block: the
+				// server builds the stored markup when the content is saved, so
+				// a preview arriving is never an edit.
 			} )
 			.fail( ( response ) => {
 				if ( response && response.statusText === 'abort' ) {
@@ -209,10 +202,6 @@
 			} )
 			.always( () => {
 				activeRequestRef.current = null;
-
-				if ( canLockPostSaving ) {
-					wp.data.dispatch( 'core/editor' ).unlockPostSaving();
-				}
 
 				setState( { loadingWidgetPreview: false } );
 			} );
@@ -364,16 +353,13 @@
 		$mainForm.data( 'backupDisabled', true );
 
 		let currentWidgetDataJson = sowbSerializeWidgetData( props.attributes.widgetData );
+		const isNewBlock = ! props.attributes.widgetData;
 
-		if ( props.attributes.widgetData ) {
+		if ( ! isNewBlock ) {
 			// If we call `setWidgetFormValues` with the last parameter
 			// ( `triggerChange` ) set to false, it won't show the correct values
 			// for some fields e.g. color and media fields.
 			formForms.setWidgetFormValues( $mainForm, props.attributes.widgetData );
-		} else {
-			const initialWidgetData = formForms.getWidgetFormValues( $mainForm );
-			currentWidgetDataJson = sowbSerializeWidgetData( initialWidgetData );
-			props.setAttributes( { widgetData: initialWidgetData } );
 		}
 
 		try {
@@ -381,6 +367,14 @@
 		} catch ( error ) {
 			$mainForm.removeData( 'sowb-block-form-initializing' );
 			throw error;
+		}
+
+		// Read a new block's values after setup, so they include any
+		// values that fields set up, such as a default preset.
+		if ( isNewBlock ) {
+			const initialWidgetData = formForms.getWidgetFormValues( $mainForm );
+			currentWidgetDataJson = sowbSerializeWidgetData( initialWidgetData );
+			props.setAttributes( { widgetData: initialWidgetData } );
 		}
 		bindBlockPreviewHandler();
 		$mainForm.removeData( 'sowb-block-form-initializing' );
@@ -411,7 +405,7 @@
 				}
 
 				$mainForm.data( 'sowb-block-last-widget-data-json', widgetDataJson );
-				props.setAttributes( { widgetData: widgetData } );
+				props.setAttributes( sowbGetChangedWidgetAttributes( widgetData ) );
 
 				// Set up a preview debounce timer to prevent multiple requests.
 				var oldTimer = $mainForm.data( 'sowb-preview-timer' );
@@ -577,6 +571,10 @@
 
 		const isMountedRef = element.useRef( true );
 		const activeRequestRef = element.useRef( null );
+		// Changes each time the block mounts or unmounts, so a form response
+		// from an earlier mount can tell it is no longer wanted.
+		const mountTokenRef = element.useRef( 0 );
+		const formLoadedTimerRef = element.useRef( null );
 		const iframeFormInitKeyRef = element.useRef( null );
 
 		const switchToBlockPreview = async () => {
@@ -621,6 +619,9 @@
 				const loadWidgetForm = ! widgetFormHtml.length;
 
 				if ( loadWidgetForm && ! loadingForm ) {
+					const mountToken = mountTokenRef.current;
+					const isCurrentMount = () => mountTokenRef.current === mountToken;
+
 					mergeState( { loadingForm: true } );
 					jQuery.post( {
 						url: sowbBlockEditorAdmin.restUrl + 'sowb/v1/widgets/forms',
@@ -633,11 +634,21 @@
 						}
 					} )
 					.done( ( widgetForm ) => {
+						if ( ! isCurrentMount() ) {
+							return;
+						}
+
 						mergeState( {
 							widgetFormHtml: widgetForm
 						} );
 
-						setTimeout( () => {
+						formLoadedTimerRef.current = setTimeout( () => {
+							formLoadedTimerRef.current = null;
+
+							if ( ! isCurrentMount() ) {
+								return;
+							}
+
 							mergeState( {
 								loadingForm: false,
 								formInitialized: false,
@@ -645,6 +656,10 @@
 						}, 0 );
 					} )
 					.fail( ( response ) => {
+						if ( ! isCurrentMount() ) {
+							return;
+						}
+
 						mergeState( { widgetFormHtml: '<div>' + getAjaxErrorMsg( response ) + '</div>' } );
 					} );
 				}
@@ -654,11 +669,6 @@
 			const loadWidgetPreview = ! loadingWidgetPreview && ! editing;
 
 			if ( loadWidgetPreview ) {
-				props.setAttributes( {
-					widgetMarkup: null,
-					widgetIcons: null
-				} );
-
 				sowbGenerateWidgetPreview(
 					props,
 					state.loadingWidgetPreview,
@@ -670,16 +680,20 @@
 			}
 		};
 
-		// componentDidMount / componentWillUnmount replacement
+		// Resets the block's state when it mounts and when it unmounts. It loads
+		// nothing: the next effect loads the form or the preview, on mount too.
 		element.useEffect( () => {
+			mountTokenRef.current++;
+
 			mergeState( {
 				...initialState,
 				isStillMounted: true,
 			} );
 
-			loadWidgetData();
-
 			return () => {
+				mountTokenRef.current++;
+				clearTimeout( formLoadedTimerRef.current );
+				formLoadedTimerRef.current = null;
 				isMountedRef.current = false;
 				mergeState( {
 					...initialState,
@@ -1369,6 +1383,30 @@ const sowbResolveSiteEditorFrame = ( frame = null ) => {
 };
 
 /**
+ * Checks if the blocks are being edited in a theme widget area.
+ *
+ * @returns {boolean} True on the Widgets screen and in the Customizer.
+ */
+const sowbIsWidgetScreen = () => [ 'customize', 'widgets' ].includes( window.pagenow );
+
+/**
+ * Gets the attributes to save for changed widget data.
+ *
+ * Nothing rebuilds the markup when a widget area saves, so it's cleared for the
+ * front end to render the current data. The flag keeps the plain title that
+ * cached markup prints.
+ *
+ * @param {Object} widgetData The changed widget data.
+ *
+ * @returns {Object} The block attributes to set.
+ */
+const sowbGetChangedWidgetAttributes = ( widgetData ) => sowbIsWidgetScreen() ? {
+	widgetData: { ...widgetData, _sow_plain_title: true },
+	widgetMarkup: null,
+	widgetIcons: null,
+} : { widgetData };
+
+/**
  * Gets the widget form inside a specific block in either the main editor, or iframe.
  *
  * Locates the widget form element by client ID, handling both standard Block Editor
@@ -1486,7 +1524,11 @@ const sowbSnapshotBlockFormToAttributes = async ( props, $form = null ) => {
 		return null;
 	}
 
-	props.setAttributes( { widgetData } );
+	const { _sow_plain_title, ...storedData } = props.attributes.widgetData || {};
+
+	if ( ! sowbIsWidgetScreen() || JSON.stringify( widgetData ) !== JSON.stringify( storedData ) ) {
+		props.setAttributes( sowbGetChangedWidgetAttributes( widgetData ) );
+	}
 
 	return widgetData;
 };
@@ -1511,13 +1553,260 @@ const sowbCloneBlocksWithWidgetData = ( blocks, widgetDataByClientId ) => {
 	} );
 };
 
+const SOWB_FORM_RECORD = 'sowb-block-last-widget-data-json';
+
+/**
+ * Reads a widget form's values as they are now, without flushing its fields.
+ *
+ * @param {jQuery} $form The widget form.
+ *
+ * @returns {string|null} The serialised values, or null if they can't be read.
+ */
+const sowbSerializeBlockFormNow = ( $form ) => {
+	const formWindow = sowbGetElementWindow( $form[0] );
+	const formJQuery = formWindow.jQuery || jQuery;
+	const formForms = formWindow.sowbForms || sowbForms;
+
+	if ( ! formForms || typeof formForms.getWidgetFormValues !== 'function' ) {
+		return null;
+	}
+
+	return sowbSerializeWidgetData( formForms.getWidgetFormValues( formJQuery( $form[0] ) ) );
+};
+
+/**
+ * Forgets the values each form last reported, so the form's next change is
+ * always passed on to its block.
+ *
+ * @param {Object} formsByClientId The widget forms, keyed by block client ID.
+ */
+const sowbForgetFormRecords = ( formsByClientId ) => {
+	Object.keys( formsByClientId ).forEach( ( clientId ) => {
+		formsByClientId[ clientId ].removeData( SOWB_FORM_RECORD );
+	} );
+};
+
+/**
+ * Whether every form the save bridge read is still in place, in a block that
+ * is still a widget block, and still holds the values that were read.
+ *
+ * @param {Object} bridge The bridge's state for this save.
+ *
+ * @returns {boolean}
+ */
+const sowbAreFormsAsRead = ( bridge ) => {
+	const blockEditorSelect = wp.data.select( 'core/block-editor' );
+
+	return bridge.clientIds.every( ( clientId ) => {
+		const $readForm = bridge.formsByClientId[ clientId ];
+		const $form = sowbGetBlockForm( clientId );
+		const snapshotJson = bridge.snapshotJsonByClientId[ clientId ];
+
+		return sowbIsDirectWidgetBlock( blockEditorSelect.getBlock( clientId ) ) &&
+			$form.length > 0 &&
+			$form[0] === $readForm[0] &&
+			snapshotJson !== null &&
+			sowbSerializeBlockFormNow( $form ) === snapshotJson;
+	} );
+};
+
+/**
+ * Whether the editor is as it was when the save bridge started reading the
+ * forms: no block or post edit since, and every form it read still in place
+ * and holding the values that were read.
+ *
+ * @param {Object} bridge The bridge's state for this save.
+ *
+ * @returns {boolean}
+ */
+const sowbIsEditorUndisturbed = ( bridge ) => {
+	const blockEditorSelect = wp.data.select( 'core/block-editor' );
+
+	// Either store hands back a new reference after any change.
+	if (
+		blockEditorSelect.getBlocks() !== bridge.blocks ||
+		bridge.getPostEdits() !== bridge.postEdits
+	) {
+		return false;
+	}
+
+	return sowbAreFormsAsRead( bridge );
+};
+
+/**
+ * Whether the only thing that changed in the editor during the save bridge's
+ * block update is that update: every other post edit and every other block
+ * attribute is as it was just before, the blocks serialise to exactly the
+ * content being saved, and every form still holds the values that were read.
+ *
+ * @param {Object} bridge The bridge's state for this save.
+ * @param {Object} before The post's edits, the blocks' order and parents, and each block's attributes, just before the update.
+ *
+ * @returns {boolean}
+ */
+const sowbIsEditorAsWritten = ( bridge, before ) => {
+	const blockEditorSelect = wp.data.select( 'core/block-editor' );
+	const postEdits = bridge.getPostEdits() || {};
+	const postEditsBefore = before.postEdits;
+
+	// The update itself is reported to the post as its blocks and selection.
+	const isOwnEdit = ( key ) => key === 'blocks' || key === 'selection';
+	const editKeys = Object.keys( postEdits ).filter( ( key ) => ! isOwnEdit( key ) );
+	const editKeysBefore = Object.keys( postEditsBefore ).filter( ( key ) => ! isOwnEdit( key ) );
+
+	if (
+		editKeys.length !== editKeysBefore.length ||
+		! editKeys.every( ( key ) => postEdits[ key ] === postEditsBefore[ key ] )
+	) {
+		return false;
+	}
+
+	// An attribute that isn't saved in the content can change, and identical
+	// blocks can swap places, without the content changing. So the blocks are
+	// compared one by one as well as by the content below.
+	const clientIds = blockEditorSelect.getClientIdsWithDescendants();
+	const areAttributesAsWritten = clientIds.length === before.clientIds.length &&
+		clientIds.every( ( clientId, index ) => {
+			// The same blocks, in the same order, under the same parents.
+			if (
+				clientId !== before.clientIds[ index ] ||
+				blockEditorSelect.getBlockRootClientId( clientId ) !== before.parentsByClientId[ clientId ]
+			) {
+				return false;
+			}
+
+			const attributes = blockEditorSelect.getBlockAttributes( clientId );
+			const attributesBefore = before.attributesByClientId[ clientId ];
+
+			if ( ! attributes || ! attributesBefore ) {
+				return false;
+			}
+
+			if ( ! Object.prototype.hasOwnProperty.call( bridge.widgetDataByClientId, clientId ) ) {
+				return attributes === attributesBefore;
+			}
+
+			const keys = Object.keys( attributes );
+
+			return keys.length === Object.keys( { ...attributesBefore, widgetData: true } ).length &&
+				keys.every( ( key ) => key === 'widgetData' ?
+					attributes.widgetData === bridge.widgetDataByClientId[ clientId ] :
+					attributes[ key ] === attributesBefore[ key ]
+				);
+		} );
+
+	// The content is compared too: it is what the post's content edit is set to.
+	return areAttributesAsWritten &&
+		wp.blocks.serialize( blockEditorSelect.getBlocks() ) === bridge.content &&
+		sowbAreFormsAsRead( bridge );
+};
+
+/**
+ * Gives the editor what the save bridge is sending: each block gets its
+ * form's values, and the post's recorded content becomes the content being
+ * saved, so the post is clean once the save completes.
+ *
+ * All or nothing. If anything in the editor changed while the forms were
+ * being read, or this is an autosave, nothing is written and the editor is
+ * left to its own edits. The content being saved is not affected either way.
+ *
+ * @param {Object} bridge The bridge's state for this save.
+ */
+const sowbSyncEditorWithSavedSnapshot = ( bridge ) => {
+	const blockEditorDispatch = wp.data.dispatch( 'core/block-editor' );
+	const editorDispatch = wp.data.dispatch( 'core/editor' );
+	let isNextChangeMarked = false;
+
+	try {
+
+		if (
+			bridge.isAutosave ||
+			! blockEditorDispatch ||
+			typeof blockEditorDispatch.updateBlockAttributes !== 'function' ||
+			typeof blockEditorDispatch.__unstableMarkNextChangeAsNotPersistent !== 'function' ||
+			! editorDispatch ||
+			typeof editorDispatch.editPost !== 'function' ||
+			! sowbIsEditorUndisturbed( bridge )
+		) {
+			return;
+		}
+
+		const blockEditorSelect = wp.data.select( 'core/block-editor' );
+		const before = {
+			postEdits: bridge.getPostEdits() || {},
+			clientIds: blockEditorSelect.getClientIdsWithDescendants(),
+			parentsByClientId: {},
+			attributesByClientId: {},
+		};
+
+		before.clientIds.forEach( ( clientId ) => {
+			before.parentsByClientId[ clientId ] = blockEditorSelect.getBlockRootClientId( clientId );
+			before.attributesByClientId[ clientId ] = blockEditorSelect.getBlockAttributes( clientId );
+		} );
+
+		const attrsByClientId = bridge.clientIds.reduce( ( attributes, clientId ) => {
+			attributes[ clientId ] = {
+				widgetData: bridge.widgetDataByClientId[ clientId ],
+			};
+
+			return attributes;
+		}, {} );
+
+		// Not persistent: the blocks change without a new content edit or undo
+		// step. The map is keyed by client ID, which the third argument says.
+		blockEditorDispatch.__unstableMarkNextChangeAsNotPersistent();
+		isNextChangeMarked = true;
+		blockEditorDispatch.updateBlockAttributes( bridge.clientIds, attrsByClientId, true );
+		isNextChangeMarked = false;
+
+		// A store subscriber can edit the editor during that dispatch. If one
+		// did, the blocks keep what is being saved and the rest is not written.
+		if ( ! sowbIsEditorAsWritten( bridge, before ) ) {
+			sowbForgetFormRecords( bridge.formsByClientId );
+			return;
+		}
+
+		// Each form's change handler skips values equal to the last it reported.
+		bridge.clientIds.forEach( ( clientId ) => {
+			bridge.formsByClientId[ clientId ].data(
+				SOWB_FORM_RECORD,
+				bridge.snapshotJsonByClientId[ clientId ]
+			);
+		} );
+
+		// The editor recorded the content before the forms were read. Replace it
+		// with what is sent, so the two match once the save completes.
+		editorDispatch.editPost( { content: bridge.content }, { undoIgnore: true } );
+	} catch ( err ) {
+		console.error( 'SiteOrigin Widgets: could not update the editor with the saved widget values', err );
+		sowbForgetFormRecords( bridge.formsByClientId );
+
+		// The mark applies to the next block change. If the update never
+		// happened, use the mark up, so it can't fall on an edit of the user's.
+		if ( isNextChangeMarked ) {
+			try {
+				blockEditorDispatch.__unstableMarkLastChangeAsPersistent();
+			} catch ( markErr ) {
+				console.error( 'SiteOrigin Widgets: could not clear the editor change mark', markErr );
+			}
+		}
+	}
+};
+
 wp.hooks.addFilter(
 	'editor.preSavePost',
 	'sowb/direct-widget-block-save-bridge',
-	async function( edits ) {
+	async function( edits, options ) {
 		try {
 			const blockEditorSelect = wp.data.select( 'core/block-editor' );
+			const editorSelect = wp.data.select( 'core/editor' );
+			const postType = editorSelect.getCurrentPostType();
+			const postId = editorSelect.getCurrentPostId();
+			const getPostEdits = () => wp.data.select( 'core' ).getEntityRecordEdits( 'postType', postType, postId );
+
+			// Both are read before any form, to tell later whether the editor changed.
 			const blocks = blockEditorSelect.getBlocks();
+			const postEdits = getPostEdits();
 			const directBlocks = sowbFindDirectWidgetBlocks( blocks );
 
 			if ( directBlocks.length === 0 ) {
@@ -1525,6 +1814,7 @@ wp.hooks.addFilter(
 			}
 
 			const widgetDataByClientId = {};
+			const formsByClientId = {};
 
 			for ( const block of directBlocks ) {
 				try {
@@ -1541,6 +1831,7 @@ wp.hooks.addFilter(
 					}
 
 					widgetDataByClientId[ block.clientId ] = widgetData;
+					formsByClientId[ block.clientId ] = $form;
 				} catch ( blockErr ) {
 					console.error( 'SiteOrigin Widgets: failed to snapshot block ' + block.clientId, blockErr );
 				}
@@ -1556,24 +1847,21 @@ wp.hooks.addFilter(
 				...( edits || {} ),
 				content: wp.blocks.serialize( clonedBlocks ),
 			};
-			const attrsByClientId = clientIds.reduce( ( attributes, clientId ) => {
-				attributes[ clientId ] = {
-					widgetData: widgetDataByClientId[ clientId ],
-				};
+			sowbSyncEditorWithSavedSnapshot( {
+				isAutosave: !! ( options && options.isAutosave ),
+				blocks,
+				postEdits,
+				getPostEdits,
+				clientIds,
+				widgetDataByClientId,
+				formsByClientId,
+				snapshotJsonByClientId: clientIds.reduce( ( snapshots, clientId ) => {
+					snapshots[ clientId ] = sowbSerializeWidgetData( widgetDataByClientId[ clientId ] );
 
-				return attributes;
-			}, {} );
-			const blockEditorDispatch = wp.data.dispatch( 'core/block-editor' );
-
-			if (
-				blockEditorDispatch &&
-				typeof blockEditorDispatch.updateBlockAttributes === 'function'
-			) {
-				blockEditorDispatch.updateBlockAttributes(
-					clientIds,
-					attrsByClientId
-				);
-			}
+					return snapshots;
+				}, {} ),
+				content: nextEdits.content,
+			} );
 
 			return nextEdits;
 		} catch ( err ) {
@@ -1588,11 +1876,21 @@ const sowbCanvasCloneElements = [
 	'#jquery-core-js',
 	'#jquery-migrate-js',
 	'#underscore-js',
-	'#editor-js-after',
 	'#wp-tinymce-js',
 	'#utils-js',
+	// WordPress emits `-extra` (localization) before a script and `-after`
+	// following it, so this list keeps them in that order.
+	//
+	// Order is all this does. It does not sequence them: the loop appends
+	// synchronously and an appended inline script runs immediately rather than
+	// waiting for the external file it depends on. When one throws, the
+	// exception is reported to the canvas window and does not propagate back
+	// out of appendChild(), so the walk carries on - the script simply had no
+	// effect. sowbEnsureIframeOldEditorApi() re-injects editor-js for exactly
+	// that case.
 	'#editor-js-extra',
 	'#editor-js',
+	'#editor-js-after',
 	'#quicktags-js-extra',
 	'#quicktags-js',
 	'#wp-block-library-js-before',
@@ -1666,6 +1964,48 @@ const sowbCanvasCloneElements = [
 	'#so-tabs-field-js',
 	'#so-tinymce-field-js',
 	'#so-toggle-field-js',
+
+	// Page Builder, for the builder field ('type' => 'builder'). Its stylesheet
+	// already reached the canvas but its script did not, so the Open Builder
+	// button rendered and did nothing. Dependencies first (see
+	// siteorigin-panels/inc/admin.php:509 for the declared list) - the jQuery UI
+	// and colour-picker handles it also needs are cloned further up.
+	'#backbone-js',
+	// moxiejs before plupload: WordPress registers plupload with a hard moxiejs
+	// dependency (wp-includes/script-loader.php:1043-1044), and plupload.js
+	// leaves window.plupload undefined if mOxie is absent. Cloning plupload
+	// alone would break Page Builder's import and upload flows inside the
+	// canvas while everything else appeared to work.
+	'#moxiejs-js',
+	'#plupload-js',
+	'#so-panels-admin-js-extra',
+	'#so-panels-admin-js',
+
+	// Page Builder's dialog templates (siteorigin-panels/tpl/js-templates.php),
+	// without which the dialog has nothing to render.
+	'#siteorigin-panels-dialog',
+	'#siteorigin-panels-dialog-tab',
+	'#siteorigin-panels-dialog-builder',
+	'#siteorigin-panels-dialog-row',
+	'#siteorigin-panels-dialog-row-cell-preview',
+	'#siteorigin-panels-dialog-widget',
+	'#siteorigin-panels-dialog-widgets',
+	'#siteorigin-panels-dialog-widgets-widget',
+	'#siteorigin-panels-dialog-widget-sidebar-widget',
+	'#siteorigin-panels-dialog-history',
+	'#siteorigin-panels-dialog-history-entry',
+	'#siteorigin-panels-dialog-prebuilt',
+	'#siteorigin-panels-dialog-prebuilt-importexport',
+	'#siteorigin-panels-builder',
+	'#siteorigin-panels-builder-row',
+	'#siteorigin-panels-builder-cell',
+	'#siteorigin-panels-builder-widget',
+	'#siteorigin-panels-context-menu',
+	'#siteorigin-panels-context-menu-section',
+	'#siteorigin-panels-directory-items',
+	'#siteorigin-panels-directory-enable',
+	'#siteorigin-panels-live-editor',
+	'#siteorigin-panels-add-layout-block-button',
 ];
 
 const sowbNormalizeAssetUrl = ( value, baseHref ) => {
@@ -1782,6 +2122,8 @@ const sowbIsScriptHandleLoadedInWindow = ( targetWindow, scriptId ) => {
 			return !! targetWindow.QTags;
 		case 'underscore-js':
 			return !! targetWindow._;
+		case 'backbone-js':
+			return !! targetWindow.Backbone;
 		default:
 			return false;
 	}
@@ -1854,6 +2196,14 @@ const sowbEnsureIframeOldEditorApi = ( frame ) => {
 	}
 
 	if ( frame.contentDocument.getElementById( 'sowb-editor-js-retry' ) ) {
+		return;
+	}
+
+	// The retry script below is appended under the same permanent dedupe as
+	// the clone walk, so it must not land in a canvas that cannot evaluate
+	// it yet. The gate schedules its own retry, and the form setup that
+	// called this re-runs each tick, so deferring here self-heals.
+	if ( ! sowbCanvasIsReadyForAssetClone( frame, sowbGetEditorAssetSourceDocument() ) ) {
 		return;
 	}
 
@@ -2084,6 +2434,12 @@ const sowbCloneElementToCanvas = ( $canvasBody, element, $source ) => {
 		if ( scriptCloneKey && canvasWindow ) {
 			clonedElement.addEventListener( 'load', () => {
 				delete canvasWindow.sowbScriptClonePending[ scriptCloneKey ];
+
+				// Forms that finished setting up before Page Builder landed
+				// skipped their builder fields, and nothing else retries them.
+				if ( scriptCloneKey === 'id:so-panels-admin-js' ) {
+					sowbEnsureCanvasBuilderFields( canvasWindow );
+				}
 			}, { once: true } );
 			clonedElement.addEventListener( 'error', () => {
 				delete canvasWindow.sowbScriptClonePending[ scriptCloneKey ];
@@ -2222,6 +2578,244 @@ const sowbCloneTinyMCEExternalPluginAssets = ( $canvasBody, sourceDoc ) => {
 };
 
 /**
+ * Handles the first wave of cloned scripts reads at evaluation time.
+ *
+ * Each is waited on only when it is neither live in the canvas window nor
+ * ours to clone from the source document. Under SCRIPT_DEBUG every handle
+ * emits with its own id, so most are clonable and never waited on - except
+ * while the canvas's own copy of a handle is still loading, since a handle
+ * the canvas already holds is not ours to clone.
+ *
+ * @type {string[]}
+ */
+const sowbCanvasBaseDependencies = [
+	'jquery-core-js',
+	'jquery-ui-core-js',
+	'jquery-ui-mouse-js',
+	'underscore-js',
+	'backbone-js',
+];
+
+/**
+ * Lists the dependencies that are neither live in the canvas nor ours to clone.
+ *
+ * A handle counts as ours to clone only when the source document has it AND the
+ * canvas does not already hold that id: sowbCloneElementToCanvas() dedupes by
+ * id, so a copy the canvas is still loading silently cancels our clone and the
+ * walk would carry on without the dependency it thought it was supplying.
+ *
+ * @param {Window}   canvasWindow The canvas iframe's window.
+ * @param {Document} sourceDoc    The document the walk clones from.
+ * @param {Document} canvasDoc    The canvas iframe's document.
+ *
+ * @returns {string[]} Script ids the walk must wait for.
+ */
+const sowbCanvasUnclonableDependencies = ( canvasWindow, sourceDoc, canvasDoc ) => {
+	return sowbCanvasBaseDependencies.filter( ( scriptId ) => {
+		if ( sowbIsScriptHandleLoadedInWindow( canvasWindow, scriptId ) ) {
+			return false;
+		}
+
+		return ! (
+			sowbGetElementById( sourceDoc, scriptId ) &&
+			! sowbGetElementById( canvasDoc, scriptId )
+		);
+	} );
+};
+
+/**
+ * Decides whether the canvas is ready for the clone walk.
+ *
+ * WordPress concatenates core scripts into load-scripts.php, and those bundle
+ * elements carry no id, so `#jquery-core-js` does not exist in the source
+ * document on a default install and jQuery cannot be cloned. The canvas loads
+ * its own copy in its <head>, asynchronously, while this runs from a React ref
+ * that fires first - so without a wait every cloned script that needs jQuery
+ * evaluates against a window that has none.
+ *
+ * sowbCloneElementToCanvas() dedupes by id against the whole canvas document,
+ * so a script appended too early can never be replaced. That is why the walk
+ * never runs before the canvas holds its dependencies and its body: cloning
+ * into a canvas that cannot evaluate the clones is worse than not cloning,
+ * because the failed nodes block every later attempt.
+ *
+ * There is no budget. Ready is observable, so the wait polls until the
+ * dependencies and the body exist, however long that takes. A canvas document
+ * that finishes loading without them gets one console.warn naming the missing
+ * handles, and the poll continues so a dependency arriving late by any route
+ * is still picked up. A canvas still loading after twenty ticks gets one
+ * "still waiting" warn. Wait state lives on the iframe element, per canvas
+ * document, so the about:blank to blob navigation cannot discard it.
+ *
+ * @param {HTMLIFrameElement} frame     The editor canvas iframe.
+ * @param {Document}          sourceDoc The document the walk clones from.
+ *
+ * @returns {boolean} True to walk now, false when a retry has been scheduled.
+ */
+const sowbCanvasIsReadyForAssetClone = ( frame, sourceDoc ) => {
+	let canvasWindow;
+	let canvasDoc;
+
+	try {
+		canvasWindow = frame && frame.contentWindow;
+		canvasDoc = frame && frame.contentDocument;
+	} catch ( e ) {
+		// A frame this code cannot read is not gateable; report ready and let
+		// the caller take its own fallback path.
+		return true;
+	}
+
+	if ( ! canvasWindow || ! canvasDoc ) {
+		return true;
+	}
+
+	// Wait state is per canvas document, kept on the iframe element rather
+	// than the canvas window: the element survives the about:blank to blob
+	// navigation that silently discards anything stored on the window. A new
+	// document gets a fresh cycle and fresh diagnostics.
+	if ( ! frame.sowbCanvasCloneWait || frame.sowbCanvasCloneWait.doc !== canvasDoc ) {
+		frame.sowbCanvasCloneWait = {
+			doc: canvasDoc,
+			attempts: 0,
+			completeMissSince: 0,
+			stallWarned: false,
+			terminalWarned: false,
+		};
+	}
+	const wait = frame.sowbCanvasCloneWait;
+
+	const missing = sowbCanvasUnclonableDependencies( canvasWindow, sourceDoc, canvasDoc );
+
+	// Ready means the dependencies have evaluated AND the body Gutenberg
+	// portals in on load exists - the walk appends there. This runs before
+	// the caller's own body check, so a not-ready verdict keeps the retry
+	// ticking instead of dying against a body-less document.
+	if ( missing.length === 0 && canvasDoc.body ) {
+		return true;
+	}
+
+	// The document finished loading, so the dependencies were either in its
+	// head or they are not coming at all. Warn once per document and keep
+	// polling - the check above picks up a dependency arriving late by any
+	// route. Two qualifiers: the pre-navigation about:blank document also
+	// reports complete, so it never counts; and a healthy canvas can report
+	// complete shortly before its scripts finish evaluating, so the warn
+	// waits for the miss to hold for a full second first.
+	if (
+		missing.length > 0 &&
+		canvasDoc.readyState === 'complete' &&
+		canvasDoc.URL !== 'about:blank'
+	) {
+		if ( ! wait.completeMissSince ) {
+			wait.completeMissSince = Date.now();
+		}
+
+		// Only the editor canvas is worth a diagnostic. The resolver also
+		// hands this gate Gutenberg's transient preview iframes, which never
+		// load these dependencies and disappear on their own.
+		if (
+			! wait.terminalWarned &&
+			frame.name === 'editor-canvas' &&
+			Date.now() - wait.completeMissSince >= 1000
+		) {
+			wait.terminalWarned = true;
+			console.warn(
+				'SiteOrigin Widgets: editor canvas finished loading without ' +
+				missing.join( ', ' ) +
+				'. Widget asset cloning is deferred until they are available.'
+			);
+		}
+	}
+
+	// One tick chain per canvas element. This is called at least twice per
+	// widget block and once per block, and they all share a single wait. The
+	// lock sits before the counting so attempts counts ticks, not callers.
+	if ( frame.sowbCanvasCloneWaitTimer ) {
+		return false;
+	}
+
+	wait.attempts++;
+
+	if (
+		wait.attempts >= 20 &&
+		! wait.stallWarned &&
+		! wait.terminalWarned &&
+		frame.name === 'editor-canvas' &&
+		canvasDoc.readyState !== 'complete'
+	) {
+		wait.stallWarned = true;
+		console.warn(
+			'SiteOrigin Widgets: still waiting for the editor canvas to load ' +
+			( missing.length ? missing.join( ', ' ) : 'its body' ) + '.'
+		);
+	}
+
+	// The timer belongs to the window that owns the iframe element, never the
+	// canvas window - a timer on the canvas window is discarded when its
+	// about:blank document navigates to the real canvas, stranding the wait.
+	const ownerWindow = ( frame.ownerDocument && frame.ownerDocument.defaultView ) || window;
+	frame.sowbCanvasCloneWaitTimer = ownerWindow.setTimeout( () => {
+		// Cleared before re-entering. Clearing afterwards would leave the
+		// re-entrant call seeing a live timer, so it would return without
+		// scheduling and the wait would end after a single tick.
+		frame.sowbCanvasCloneWaitTimer = 0;
+
+		if ( frame.isConnected ) {
+			sowbMaybeSetupSiteEditorAssets( frame );
+		}
+	}, 250 );
+
+	return false;
+};
+
+/**
+ * Sets up any builder fields Page Builder had not loaded in time to handle.
+ *
+ * siteorigin-widget-admin reaches the canvas through its <head>, while
+ * so-panels-admin arrives only through the clone walk, so a form can finish
+ * setting up while soPanelsSetupBuilderWidget is still undefined. The check in
+ * base/js/admin.js is a bare `if` with no retry, so those fields would stay
+ * dead for the rest of the page.
+ *
+ * @param {Window} canvasWindow The canvas iframe's window.
+ *
+ * @returns {boolean} True when Page Builder was available to set fields up.
+ */
+const sowbEnsureCanvasBuilderFields = ( canvasWindow ) => {
+	let canvasJQuery;
+
+	try {
+		canvasJQuery = canvasWindow && canvasWindow.jQuery;
+	} catch ( e ) {
+		// Ignore cross-window errors (e.g. iframe detached or navigated
+		// between the caller's checks and this read).
+		return false;
+	}
+
+	if (
+		! canvasJQuery ||
+		typeof canvasJQuery.fn.soPanelsSetupBuilderWidget === 'undefined'
+	) {
+		return false;
+	}
+
+	canvasJQuery( '.siteorigin-widget-field-type-builder > .siteorigin-page-builder-field' ).each( function() {
+		const $field = canvasJQuery( this );
+
+		// Only fields Page Builder has never set up. Page Builder skips these
+		// itself, but checking here keeps an open dialog or an unsaved edit
+		// out of the call entirely.
+		if ( $field.data( 'soPanelsBuilderWidgetInitialized' ) ) {
+			return;
+		}
+
+		$field.soPanelsSetupBuilderWidget( { builderType: $field.data( 'type' ) } );
+	} );
+
+	return true;
+};
+
+/**
  * Sets up assets required for the Site Editor iframe.
  *
  * This function ensures that necessary HTML templates, scripts, and styles are copied
@@ -2231,9 +2825,7 @@ const sowbCloneTinyMCEExternalPluginAssets = ( $canvasBody, sourceDoc ) => {
  * The function performs the following steps:
  * 1. Resolves the current Site Editor iframe and confirms it is accessible.
  * 2. Copies elements specified in `sowbCanvasCloneElements` to the iframe's canvas body.
- * 3. Copies elements specified in `sowbCanvasRemoveElements` to the iframe's canvas body
- *    and removes the originals from the main document.
- * 4. Sets the `ajaxurl` variable in the iframe's `contentWindow` for AJAX requests if it
+ * 3. Sets the `ajaxurl` variable in the iframe's `contentWindow` for AJAX requests if it
  *    is not already defined.
  */
 const sowbMaybeSetupSiteEditorAssets = ( frame = null ) => {
@@ -2250,12 +2842,6 @@ const sowbMaybeSetupSiteEditorAssets = ( frame = null ) => {
 			currentFrame.contentWindow.document
 		);
 	} catch ( e ) {
-		return;
-	}
-
-	const $canvasBody = jQuery( iframeDocument ).find( 'body' );
-
-	if ( $canvasBody.length === 0 ) {
 		return;
 	}
 
@@ -2276,7 +2862,24 @@ const sowbMaybeSetupSiteEditorAssets = ( frame = null ) => {
 		sourceDoc = document;
 	}
 
+	// Copies plain values and needs no jQuery, so it runs while we wait.
 	sowbEnsureIframeEditorGlobals( currentFrame );
+
+	// Everything below appends to the canvas under a dedupe that is permanent,
+	// so none of it may run before the canvas can evaluate what it appends.
+	// The gate requires the canvas body too, so it runs before the body check
+	// below: its not-ready verdict keeps its own retry ticking, where a bare
+	// return against a body-less document would end the wait for good.
+	if ( ! sowbCanvasIsReadyForAssetClone( currentFrame, sourceDoc ) ) {
+		return;
+	}
+
+	const $canvasBody = jQuery( iframeDocument ).find( 'body' );
+
+	if ( $canvasBody.length === 0 ) {
+		return;
+	}
+
 	sowbCloneElementsToCanvas( $canvasBody, sourceDoc );
 	sowbCloneTinyMCEExternalPluginAssets( $canvasBody, sourceDoc );
 	sowbEnsureIframeOldEditorApi( currentFrame );
@@ -2292,6 +2895,16 @@ const sowbMaybeSetupSiteEditorAssets = ( frame = null ) => {
 	} catch ( e ) {
 		// Ignore cross-window errors (e.g. iframe detached between the
 		// initial check and the assignment).
+	}
+
+	// Last, so Page Builder's dialog templates are already in the canvas. This
+	// covers the case where so-panels-admin was present before the walk, so no
+	// load event fires for the clone.
+	try {
+		sowbEnsureCanvasBuilderFields( currentFrame.contentWindow );
+	} catch ( e ) {
+		// Ignore cross-window errors (e.g. iframe detached between the
+		// initial check and this call).
 	}
 };
 

@@ -3,7 +3,7 @@
 Plugin Name: Page Builder by SiteOrigin
 Plugin URI: https://siteorigin.com/page-builder/
 Description: A drag and drop, responsive page builder that simplifies building your website.
-Version: 2.36.0
+Version: 2.38.0
 Author: SiteOrigin
 Author URI: https://siteorigin.com
 License: GPL3
@@ -11,7 +11,9 @@ License URI: http://www.gnu.org/licenses/gpl.html
 Donate link: https://siteorigin.com/downloads/premium/
 */
 
-define( 'SITEORIGIN_PANELS_VERSION', '2.36.0' );
+define( 'SITEORIGIN_PANELS_VERSION', '2.38.0' );
+// Contract version of the siteorigin_panels_layout_update_pre_write filter; bump on a breaking change to its arguments or meaning.
+define( 'SITEORIGIN_PANELS_LAYOUT_UPDATE_PRE_WRITE', 1 );
 
 if ( ! defined( 'SITEORIGIN_PANELS_JS_SUFFIX' ) ) {
 	define( 'SITEORIGIN_PANELS_JS_SUFFIX', '.min' );
@@ -40,6 +42,7 @@ class SiteOrigin_Panels {
 		add_filter( 'body_class', array( $this, 'body_class' ) );
 		add_filter( 'siteorigin_panels_data', array( $this, 'process_panels_data' ), 5 );
 		add_filter( 'siteorigin_panels_widget_class', array( $this, 'fix_namespace_escaping' ), 5 );
+		add_filter( 'map_meta_cap', array( $this, 'restrict_panels_data_meta_caps' ), 10, 4 );
 
 		add_action( 'activated_plugin', array( $this, 'activated_plugin' ) );
 		add_action( 'deactivated_plugin', array( $this, 'deactivated_plugin' ) );
@@ -513,11 +516,25 @@ class SiteOrigin_Panels {
 	 * @return array
 	 */
 	public function body_class( $classes ) {
-		if ( self::is_panel() ) {
+		$fallback = true;
+
+		if (
+			self::is_panel() ||
+			( is_singular() && function_exists( 'has_block' ) && has_block( 'siteorigin-panels/layout-block', get_queried_object() ) )
+		) {
 			$classes[] = 'siteorigin-panels';
 			$classes[] = 'siteorigin-panels-before-js';
+		} elseif ( $this->widget_areas_have_layout() ) {
+			// A widget area layout doesn't make this a Page Builder page, so it only gets the fallback.
+			$classes[] = 'siteorigin-panels-before-js';
+		} else {
+			$fallback = false;
+		}
 
-			add_action( 'wp_footer', array( $this, 'strip_before_js' ), 99 );
+		if ( $fallback ) {
+			// styling.js clears this fallback while initializing full-width rows.
+			// Pages without that script still need the footer fallback removed.
+			add_action( 'wp_footer', array( $this, 'strip_before_js_without_front_styles' ), 99 );
 		}
 
 		if ( self::is_home() ) {
@@ -535,6 +552,94 @@ class SiteOrigin_Panels {
 		}
 
 		return $classes;
+	}
+
+	/**
+	 * Check whether an active widget area holds a Page Builder layout. Widgets render after the body
+	 * tag, so this reads the stored widget areas: a Layout Builder widget, or a block widget that
+	 * contains a Layout Builder Legacy Widget block or a Layout Block.
+	 *
+	 * @return bool
+	 */
+	private function widget_areas_have_layout() {
+		if ( is_active_widget( false, false, 'siteorigin-panels-builder' ) ) {
+			return true;
+		}
+
+		$block_widgets = get_option( 'widget_block' );
+		$sidebars      = wp_get_sidebars_widgets();
+		if ( ! is_array( $block_widgets ) || ! is_array( $sidebars ) ) {
+			return false;
+		}
+
+		foreach ( $sidebars as $sidebar => $widgets ) {
+			if (
+				$sidebar === 'wp_inactive_widgets' ||
+				strpos( $sidebar, 'orphaned_widgets' ) === 0 ||
+				! is_array( $widgets )
+			) {
+				continue;
+			}
+
+			foreach ( $widgets as $widget ) {
+				if ( ! is_string( $widget ) || ! preg_match( '/^block-(\d+)$/', $widget, $match ) ) {
+					continue;
+				}
+
+				$content = isset( $block_widgets[ $match[1] ]['content'] ) ? $block_widgets[ $match[1] ]['content'] : '';
+				if (
+					! is_string( $content ) ||
+					(
+						strpos( $content, '<!-- wp:legacy-widget' ) === false &&
+						strpos( $content, '<!-- wp:siteorigin-panels/layout-block' ) === false
+					)
+				) {
+					continue;
+				}
+
+				if ( self::blocks_have_layout( parse_blocks( $content ) ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Check parsed blocks, at any depth, for a Layout Builder Legacy Widget block or a Layout Block.
+	 *
+	 * @param array $blocks Blocks from parse_blocks().
+	 *
+	 * @return bool
+	 */
+	private static function blocks_have_layout( $blocks ) {
+		foreach ( $blocks as $block ) {
+			if ( ! is_array( $block ) || ! isset( $block['blockName'] ) || ! is_string( $block['blockName'] ) ) {
+				continue;
+			}
+
+			if ( $block['blockName'] === 'siteorigin-panels/layout-block' ) {
+				return true;
+			}
+
+			$attrs = isset( $block['attrs'] ) && is_array( $block['attrs'] ) ? $block['attrs'] : array();
+			if (
+				$block['blockName'] === 'core/legacy-widget' &&
+				(
+					( isset( $attrs['idBase'] ) && $attrs['idBase'] === 'siteorigin-panels-builder' ) ||
+					( isset( $attrs['id'] ) && is_string( $attrs['id'] ) && strpos( $attrs['id'], 'siteorigin-panels-builder-' ) === 0 )
+				)
+			) {
+				return true;
+			}
+
+			if ( ! empty( $block['innerBlocks'] ) && is_array( $block['innerBlocks'] ) && self::blocks_have_layout( $block['innerBlocks'] ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -667,6 +772,90 @@ class SiteOrigin_Panels {
 		return preg_replace( '/\\\\+/', '\\', $class );
 	}
 
+	/**
+	 * Require unfiltered_html to add, edit or delete the panels_data post meta
+	 * through core meta-capability routes. Plugin writes use update_post_meta()
+	 * directly and do not pass through map_meta_cap, so they are unaffected.
+	 *
+	 * The same rule applies to a key that resolves to panels_data:
+	 * - a key that is panels_data once its slashes are removed, as the metadata
+	 *   functions do, or once sanitize_key() has run on it, as a caller can do
+	 *   between its capability check and its write;
+	 * - a key that the database treats as equal to panels_data. The metadata
+	 *   functions select the rows to update or delete with the database's own
+	 *   comparison of the key.
+	 *
+	 * @param string[] $caps    Required primitive caps as mapped so far.
+	 * @param string   $cap     The capability being mapped.
+	 * @param int      $user_id Acting user ID.
+	 * @param array    $args    $args[0] = object (post) ID, $args[1] = meta key.
+	 *
+	 * @return string[] Unchanged $caps, or array( 'do_not_allow' ) to deny.
+	 */
+	public function restrict_panels_data_meta_caps( $caps, $cap, $user_id, $args ) {
+		if ( ! in_array( $cap, array( 'add_post_meta', 'edit_post_meta', 'delete_post_meta' ), true ) ) {
+			return $caps;
+		}
+
+		if ( ! isset( $args[1] ) || ! is_string( $args[1] ) ) {
+			return $caps;
+		}
+
+		if ( user_can( $user_id, 'unfiltered_html' ) ) {
+			return $caps;
+		}
+
+		$key       = $args[1];
+		$unslashed = wp_unslash( $key );
+
+		if ( in_array( 'panels_data', array( $key, $unslashed, sanitize_key( $unslashed ) ), true ) ) {
+			return array( 'do_not_allow' );
+		}
+
+		foreach ( array_unique( array( $key, $unslashed ) ) as $candidate ) {
+			if ( $this->database_equates_meta_key_with_panels_data( $candidate ) ) {
+				return array( 'do_not_allow' );
+			}
+		}
+
+		return $caps;
+	}
+
+	/**
+	 * Whether the database treats a meta key as equal to panels_data.
+	 *
+	 * The comparison is the one update_metadata() and delete_metadata() make
+	 * when they select rows, so the answer follows the collation of the meta
+	 * key column: letter case, accents and trailing spaces are decided by the
+	 * database, not here. A stored key that is equal to both the given key and
+	 * panels_data shows the two are equal. The post is not part of the
+	 * question, so the answer holds for a post that gets its row later.
+	 *
+	 * The database is asked each time; no answer is kept. A database with no
+	 * row equal to panels_data has nothing to compare with and gives no match.
+	 *
+	 * @param string $key The meta key to compare.
+	 *
+	 * @return bool True if equal. Also true if the comparison could not be made.
+	 */
+	private function database_equates_meta_key_with_panels_data( $key ) {
+		global $wpdb;
+
+		$match = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT 1 FROM $wpdb->postmeta WHERE meta_key = %s AND meta_key = 'panels_data' LIMIT 1",
+				$key
+			)
+		);
+
+		// A failed query gives no answer. Treat the key as equal.
+		if ( ! empty( $wpdb->last_error ) ) {
+			return true;
+		}
+
+		return null !== $match;
+	}
+
 	public static function front_css_url() {
 		return self::renderer()->front_css_url();
 	}
@@ -691,6 +880,16 @@ class SiteOrigin_Panels {
 	 */
 	public function strip_before_js() {
 		?><script>document.body.className = document.body.className.replace("siteorigin-panels-before-js","");</script><?php
+	}
+
+	/**
+	 * Remove the fallback in the footer for layouts without the styling script.
+	 * Full-width rows clear the class in styling.js immediately before stretching.
+	 */
+	public function strip_before_js_without_front_styles() {
+		if ( ! wp_script_is( 'siteorigin-panels-front-styles', 'enqueued' ) && ! wp_script_is( 'siteorigin-panels-front-styles', 'done' ) ) {
+			$this->strip_before_js();
+		}
 	}
 
 	/**

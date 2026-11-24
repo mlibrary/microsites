@@ -217,6 +217,148 @@ class SiteOrigin_Widget_PriceTable_Widget extends SiteOrigin_Widget {
 						),
 					),
 
+					'fonts' => array(
+						'type' => 'section',
+						'label' => __( 'Fonts', 'so-widgets-bundle' ),
+						'hide' => true,
+						'fields' => array(
+							'title' => array(
+								'type' => 'section',
+								'label' => __( 'Title', 'so-widgets-bundle' ),
+								'hide' => true,
+								'fields' => array(
+									'font' => array(
+										'type' => 'font',
+										'label' => __( 'Font', 'so-widgets-bundle' ),
+										'default' => 'default',
+									),
+									'size' => array(
+										'type' => 'measurement',
+										'label' => __( 'Size', 'so-widgets-bundle' ),
+									),
+								),
+							),
+
+							'subtitle' => array(
+								'type' => 'section',
+								'label' => __( 'Subtitle', 'so-widgets-bundle' ),
+								'hide' => true,
+								'fields' => array(
+									'font' => array(
+										'type' => 'font',
+										'label' => __( 'Font', 'so-widgets-bundle' ),
+										'default' => 'default',
+									),
+									'size' => array(
+										'type' => 'measurement',
+										'label' => __( 'Size', 'so-widgets-bundle' ),
+									),
+								),
+							),
+
+							'price' => array(
+								'type' => 'section',
+								'label' => __( 'Price', 'so-widgets-bundle' ),
+								'hide' => true,
+								'fields' => array(
+									'font' => array(
+										'type' => 'font',
+										'label' => __( 'Font', 'so-widgets-bundle' ),
+										'default' => 'default',
+									),
+									'size' => array(
+										'type' => 'measurement',
+										'label' => __( 'Size', 'so-widgets-bundle' ),
+									),
+								),
+							),
+
+							'sale_price' => array(
+								'type' => 'section',
+								'label' => __( 'Sale price', 'so-widgets-bundle' ),
+								'hide' => true,
+								'fields' => array(
+									'font' => array(
+										'type' => 'font',
+										'label' => __( 'Font', 'so-widgets-bundle' ),
+										'default' => 'default',
+									),
+									'size' => array(
+										'type' => 'measurement',
+										'label' => __( 'Size', 'so-widgets-bundle' ),
+									),
+								),
+							),
+
+							'original_price' => array(
+								'type' => 'section',
+								'label' => __( 'Original price', 'so-widgets-bundle' ),
+								'hide' => true,
+								'fields' => array(
+									'font' => array(
+										'type' => 'font',
+										'label' => __( 'Font', 'so-widgets-bundle' ),
+										'default' => 'default',
+									),
+									'size' => array(
+										'type' => 'measurement',
+										'label' => __( 'Size', 'so-widgets-bundle' ),
+									),
+								),
+							),
+
+							'period' => array(
+								'type' => 'section',
+								'label' => __( 'Period', 'so-widgets-bundle' ),
+								'hide' => true,
+								'fields' => array(
+									'font' => array(
+										'type' => 'font',
+										'label' => __( 'Font', 'so-widgets-bundle' ),
+										'default' => 'default',
+									),
+									'size' => array(
+										'type' => 'measurement',
+										'label' => __( 'Size', 'so-widgets-bundle' ),
+									),
+								),
+							),
+
+							'features' => array(
+								'type' => 'section',
+								'label' => __( 'Features', 'so-widgets-bundle' ),
+								'hide' => true,
+								'fields' => array(
+									'font' => array(
+										'type' => 'font',
+										'label' => __( 'Font', 'so-widgets-bundle' ),
+										'default' => 'default',
+									),
+									'size' => array(
+										'type' => 'measurement',
+										'label' => __( 'Size', 'so-widgets-bundle' ),
+									),
+								),
+							),
+
+							'button' => array(
+								'type' => 'section',
+								'label' => __( 'Button', 'so-widgets-bundle' ),
+								'hide' => true,
+								'fields' => array(
+									'font' => array(
+										'type' => 'font',
+										'label' => __( 'Font', 'so-widgets-bundle' ),
+										'default' => 'default',
+									),
+									'size' => array(
+										'type' => 'measurement',
+										'label' => __( 'Size', 'so-widgets-bundle' ),
+									),
+								),
+							),
+						),
+					),
 				),
 			),
 		);
@@ -304,6 +446,8 @@ class SiteOrigin_Widget_PriceTable_Widget extends SiteOrigin_Widget {
 			}
 		}
 
+		$font_variables = $this->get_font_less_variables( $instance );
+
 		$button_attrs = array(
 			'class' => 'ow-pt-link',
 		);
@@ -321,11 +465,17 @@ class SiteOrigin_Widget_PriceTable_Widget extends SiteOrigin_Widget {
 			'button_attrs'         => $button_attrs,
 			'equalize_row_heights' => ! empty( $instance['equalize_row_heights'] ),
 			'any_column_has_image' => $any_column_has_image,
+			'title_has_font'       => isset( $font_variables['title_size'] ) || isset( $font_variables['title_font'] ),
 		);
 	}
 
 	public function get_style_name( $instance ) {
-		if ( empty( $instance['design']['theme'] ) ) {
+		// The theme names the template, LESS and CSS files, so only a plain name is used.
+		if (
+			empty( $instance['design']['theme'] ) ||
+			! is_string( $instance['design']['theme'] ) ||
+			! preg_match( '/^[A-Za-z0-9_-]+$/D', $instance['design']['theme'] )
+		) {
 			return 'atom';
 		}
 
@@ -349,35 +499,84 @@ class SiteOrigin_Widget_PriceTable_Widget extends SiteOrigin_Widget {
 		) );
 
 		$colors = array(
-			'header_color'               => $instance['design']['header']['background_color'],
-			'featured_header_color'      => $instance['design']['header']['featured_background_color'],
-			'header_text_color'         => $instance['design']['header']['color'],
-			'featured_header_text_color' => $instance['design']['header']['featured_color'],
+			'header_color'               => $instance['design']['header']['background_color'] ?? '',
+			'featured_header_color'      => $instance['design']['header']['featured_background_color'] ?? '',
+			'header_text_color'         => $instance['design']['header']['color'] ?? '',
+			'featured_header_text_color' => $instance['design']['header']['featured_color'] ?? '',
 
-			'feature_text_color'          => $instance['design']['feature']['color'],
+			'feature_text_color'          => $instance['design']['feature']['color'] ?? '',
 
-			'button_container_color'               => $instance['design']['button']['container_color'],
-			'button_background_color'      => $instance['design']['button']['background_color'],
-			'featured_button_background_color'      => $instance['design']['button']['featured_background_color'],
+			'button_container_color'               => $instance['design']['button']['container_color'] ?? '',
+			'button_background_color'      => $instance['design']['button']['background_color'] ?? '',
+			'featured_button_background_color'      => $instance['design']['button']['featured_background_color'] ?? '',
 		);
 
 		if ( ! class_exists( 'SiteOrigin_Widgets_Color_Object' ) ) {
 			require plugin_dir_path( SOW_BUNDLE_BASE_FILE ) . 'base/inc/color.php';
 		}
 
-		if ( ! empty( $instance['design']['button']['background_color'] ) ) {
-			$color = new SiteOrigin_Widgets_Color_Object( $instance['design']['button']['background_color'] );
+		if ( ! empty( $colors['button_background_color'] ) ) {
+			$color = new SiteOrigin_Widgets_Color_Object( $colors['button_background_color'] );
 			$color->lum += ( $color->lum > 0.75 ? - 0.5 : 0.8 );
 			$colors['button_text_color'] = $color->hex;
 		}
 
-		if ( ! empty( $instance['design']['button']['featured_background_color'] ) ) {
-			$color = new SiteOrigin_Widgets_Color_Object( $instance['design']['button']['featured_background_color'] );
+		if ( ! empty( $colors['featured_button_background_color'] ) ) {
+			$color = new SiteOrigin_Widgets_Color_Object( $colors['featured_button_background_color'] );
 			$color->lum += ( $color->lum > 0.75 ? - 0.5 : 0.8 );
 			$colors['featured_button_text_color'] = $color->hex;
 		}
 
-		return $colors;
+		return array_merge( $colors, $this->get_font_less_variables( $instance ) );
+	}
+
+	/**
+	 * Get the LESS variables of the font settings in use.
+	 *
+	 * A default font or an empty size adds no variable, which keeps the style
+	 * hash of a widget that doesn't use these settings.
+	 *
+	 * @return array
+	 */
+	private function get_font_less_variables( $instance ) {
+		$less_vars = array();
+		$fonts = $instance['design']['fonts'] ?? array();
+
+		if ( ! is_array( $fonts ) ) {
+			return $less_vars;
+		}
+
+		$parts = array( 'title', 'subtitle', 'price', 'sale_price', 'original_price', 'period', 'features', 'button' );
+
+		foreach ( $parts as $part ) {
+			if ( empty( $fonts[ $part ] ) || ! is_array( $fonts[ $part ] ) ) {
+				continue;
+			}
+
+			$styles = $fonts[ $part ];
+
+			if ( ! empty( $styles['size'] ) ) {
+				$less_vars[ $part . '_size' ] = $styles['size'];
+			}
+
+			if (
+				empty( $styles['font'] ) ||
+				! is_string( $styles['font'] ) ||
+				$styles['font'] === 'default'
+			) {
+				continue;
+			}
+
+			$font = siteorigin_widget_get_font( $styles['font'] );
+			$less_vars[ $part . '_font' ] = $font['family'];
+			$less_vars[ $part . '_font_style' ] = ! empty( $font['style'] ) ? $font['style'] : 'normal';
+
+			if ( ! empty( $font['weight_raw'] ) ) {
+				$less_vars[ $part . '_font_weight' ] = $font['weight_raw'];
+			}
+		}
+
+		return $less_vars;
 	}
 
 	/**
@@ -462,10 +661,9 @@ class SiteOrigin_Widget_PriceTable_Widget extends SiteOrigin_Widget {
 		}
 
 		return array(
-			sprintf(
+			$this->premium_teaser(
 				__( 'Add a Price Table feature tooltip with %sSiteOrigin Premium%s', 'so-widgets-bundle' ),
-				'<a href="https://siteorigin.com/downloads/premium/?featured_addon=plugin/tooltip" target="_blank" rel="noopener noreferrer">',
-				'</a>'
+				'plugin/tooltip'
 			),
 		);
 	}

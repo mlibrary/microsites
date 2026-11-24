@@ -33,6 +33,19 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 	private $force_kses_floor = false;
 
 	/**
+	 * Pre-write context for one layout-update ability write: null, or
+	 * array( 'post_id' => int, 'block_index' => int ).
+	 *
+	 * Set only by sanitize_block_for_layout_update(), and taken (read and
+	 * cleared) once by the save branch of render_layout_block(), which then
+	 * fires the `siteorigin_panels_layout_update_pre_write` hook. Private so no
+	 * third-party code can set or clear it.
+	 *
+	 * @var array|null
+	 */
+	private $layout_update_pre_write = null;
+
+	/**
 	 * Get the singleton instance
 	 *
 	 * @return SiteOrigin_Panels_Compat_Layout_Block
@@ -212,6 +225,12 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 			// unarmed paths), never at render.
 			$panels_data = $this->prepare_render_panels_data( $panels_data );
 		} else {
+			// Take the layout-update pre-write context once. Clearing it here
+			// means a nested save started from inside this one (an AI pre-save
+			// filter consumer, or a widget update()) does not fire the hook.
+			$layout_update_pre_write = $this->layout_update_pre_write;
+			$this->layout_update_pre_write = null;
+
 			/**
 			 * Filter a single Layout Block's panels_data before it is sanitized,
 			 * allowing an AI-generated layout to be supplied or transformed.
@@ -237,20 +256,59 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 			 * capability — AI-transformed output is prompt-injectable no matter
 			 * whose credential carries the request. Non-array returns are ignored.
 			 *
-			 * @since {NEXT_VERSION}
+			 * @since 2.38.0
 			 * @api
 			 *
 			 * @param array $panels_data The Layout Block's panels_data (grids, grid_cells, widgets).
 			 */
 			$filtered_panels_data = apply_filters( 'siteorigin_panels_ai_block_layout_pre_save', $panels_data );
+			if ( $layout_update_pre_write !== null && is_array( $filtered_panels_data ) ) {
+				SiteOrigin_Panels_Layout_Update_Unchanged::assert_walkable( $filtered_panels_data );
+				SiteOrigin_Panels_Layout_Update_Pre_Write::assert_supported_values( $filtered_panels_data );
+			}
 			$ai_changed_layout = is_array( $filtered_panels_data ) && $filtered_panels_data !== $panels_data;
 			if ( $ai_changed_layout ) {
 				$panels_data = $filtered_panels_data;
 			}
 
+			// Layout-update ability write: widgets the caller sent back
+			// unchanged keep their stored value; they skip update() and the
+			// floor. Only when the layout is still the caller's: a layout the
+			// AI pre-save filter replaced is floored whole.
+			$restored  = array();
+			$snapshots = array();
+			$kept      = array();
+			if (
+				$layout_update_pre_write !== null &&
+				! $ai_changed_layout &&
+				! empty( $layout_update_pre_write['stored']['widgets'] ) &&
+				is_array( $layout_update_pre_write['stored']['widgets'] ) &&
+				! empty( $panels_data['widgets'] ) &&
+				is_array( $panels_data['widgets'] )
+			) {
+				$incoming = array();
+				foreach ( $panels_data['widgets'] as $key => $widget ) {
+					if ( SiteOrigin_Panels_Layout_Update_Unchanged::comparable( $widget ) ) {
+						$incoming[ $key ] = $widget;
+					}
+				}
+				$baseline = array();
+				foreach ( $layout_update_pre_write['stored']['widgets'] as $key => $widget ) {
+					if ( SiteOrigin_Panels_Layout_Update_Unchanged::comparable( $widget ) ) {
+						$baseline[ $key ] = $widget;
+					}
+				}
+
+				$matches  = SiteOrigin_Panels_Layout_Update_Unchanged::match( $incoming, $baseline, $layout_update_pre_write['object_keys'] );
+				$restored = SiteOrigin_Panels_Layout_Update_Unchanged::restore( $incoming, $baseline, $matches );
+				foreach ( $restored as $key => $widget ) {
+					$snapshots[ $key ] = SiteOrigin_Panels_Layout_Update_Pre_Write::detach( $widget );
+				}
+			}
+
 			// Save-time validation (sanitize_block()): strict, capability-gated
 			// sanitize.
-			$panels_data = $this->sanitize_panels_data( $panels_data );
+			$panels_data = $this->sanitize_panels_data( $panels_data, $restored );
 
 			// current_user_can() runs in the real save-time request context
 			// (the author's session), which is the only place capability-gated
@@ -268,7 +326,51 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 				// #2316). wp_kses_post() needs no hydrated registry and is
 				// idempotent, so it's a safe universal floor independent of
 				// that failure mode.
-				$panels_data['widgets'] = SiteOrigin_Panels_Admin::kses_deep( $panels_data['widgets'] );
+				if ( $layout_update_pre_write !== null ) {
+					// A layout-update write floors every widget except one that
+					// still equals the stored widget it was matched to.
+					SiteOrigin_Panels_Layout_Update_Unchanged::assert_walkable( $panels_data );
+					$panels_data['widgets'] = SiteOrigin_Panels_Layout_Update_Unchanged::floor( $panels_data['widgets'], $snapshots, array(), $kept );
+				} else {
+					$panels_data['widgets'] = SiteOrigin_Panels_Admin::kses_deep( $panels_data['widgets'] );
+				}
+			}
+
+			// Layout-update ability write: settle the layout into the form the
+			// post update will store, check that the builder can load that
+			// form, then let an add-on stop the write. All three run before
+			// the render below, and the render, the returned panelsData and
+			// the same-request memo all use this final form.
+			if ( $layout_update_pre_write !== null ) {
+				$kept_widgets = array();
+				foreach ( $kept as $key ) {
+					$kept_widgets[ $key ] = $panels_data['widgets'][ $key ];
+				}
+
+				$panels_data = $this->final_stored_panels_data( $panels_data );
+
+				// For a user without unfiltered_html, WordPress kses runs over
+				// the post content. A kept widget it would change or strip
+				// (an existing embed, for example) stops the write: storing
+				// the layout would lose content the caller did not change.
+				if ( ! empty( $kept_widgets ) && ! current_user_can( 'unfiltered_html' ) ) {
+					$this->assert_kept_widgets_stored( $kept_widgets, $panels_data );
+				}
+
+				// The same structural rule an editor save of a classic layout
+				// applies. Only a layout-update write reaches this; an editor
+				// save of a Layout Block is stored as before.
+				if ( SiteOrigin_Panels_Admin::validate_layout_structure( $panels_data ) === null ) {
+					throw new SiteOrigin_Panels_Layout_Update_Aborted(
+						new WP_Error(
+							'siteorigin_panels_layout_update_unresolved_reference',
+							__( 'The layout was not saved because the builder cannot load it. A layout needs grids and grid_cells lists. Each grid_cells entry needs a numeric grid that points at an existing row. Each widget needs a numeric panels_info.grid and panels_info.cell that point at an existing row and cell. The layout-get ability returns layouts in this shape.', 'siteorigin-panels' )
+						)
+					);
+				}
+
+				$panels_data = SiteOrigin_Panels_Layout_Update_Pre_Write::detach( $panels_data );
+				SiteOrigin_Panels_Layout_Update_Pre_Write::run( $panels_data, $layout_update_pre_write['post_id'], 'block', $layout_update_pre_write['block_index'] );
 			}
 		}
 		$builder_id = isset( $attributes['builder_id'] ) ? $attributes['builder_id'] : uniqid( 'gb' . get_the_ID() . '-' );
@@ -321,12 +423,149 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 		return $attributes;
 	}
 
+	/**
+	 * The panelsData a layout-update block write will store.
+	 *
+	 * The post update that follows the save branch runs WordPress's save
+	 * filters over the post content (for a user without `unfiltered_html`
+	 * this includes core kses over every block attribute) and then
+	 * validate_post_data(), which undoes core's `&amp;` artifact. Running the
+	 * same transforms here until the layout stops changing gives the form
+	 * that is stored, so the pre-write hook payload equals the stored layout
+	 * and the later save finds nothing left to change. For a user without
+	 * `unfiltered_html`, the result is then checked against the widgets the
+	 * floor kept (assert_kept_widgets_stored()).
+	 *
+	 * At most 8 passes: this is a fail-closed limit, not a claim that the
+	 * filters always settle. A layout that has not settled by then, or a pass
+	 * that yields no usable layout, stops the write. For a user without
+	 * `unfiltered_html`, each pass removes one `amp;` level from tag-free
+	 * text, and core kses may then pad a numeric entity once, so text with N
+	 * `amp;` levels settles by pass N + 2 (`&amp;#91;` on pass 3,
+	 * `&amp;amp;#91;` on pass 4). 8 passes accept up to six levels, well past
+	 * any escaping an author writes by hand, and cap the cost at eight
+	 * filter passes over one block.
+	 *
+	 * @param array $panels_data Sanitized, floored panelsData.
+	 *
+	 * @throws SiteOrigin_Panels_Layout_Update_Aborted Code siteorigin_panels_layout_update_unstable.
+	 *
+	 * @return array
+	 */
+	private function final_stored_panels_data( $panels_data ) {
+		for ( $pass = 0; $pass < 8; $pass++ ) {
+			$next = $this->simulate_post_save( $panels_data );
+
+			if ( ! is_array( $next ) ) {
+				break;
+			}
+
+			if ( $next === $panels_data ) {
+				return $next;
+			}
+
+			$panels_data = $next;
+		}
+
+		throw new SiteOrigin_Panels_Layout_Update_Aborted(
+			new WP_Error(
+				'siteorigin_panels_layout_update_unstable',
+				__( 'The layout could not be prepared for saving.', 'siteorigin-panels' )
+			)
+		);
+	}
+
+	/**
+	 * Stop a layout-update write that would change a kept widget.
+	 *
+	 * Block storage is JSON, so a kept widget is stored unchanged when the
+	 * settled panelsData holds its JSON form at the same key.
+	 *
+	 * @param array $kept_widgets Key => widget the floor kept.
+	 * @param array $panels_data  The settled panelsData from final_stored_panels_data().
+	 *
+	 * @throws SiteOrigin_Panels_Layout_Update_Aborted Code siteorigin_panels_layout_update_needs_unfiltered_html.
+	 */
+	private function assert_kept_widgets_stored( $kept_widgets, $panels_data ) {
+		foreach ( $kept_widgets as $key => $widget ) {
+			if (
+				! isset( $panels_data['widgets'][ $key ] ) ||
+				! SiteOrigin_Panels_Layout_Update_Unchanged::same( json_decode( wp_json_encode( $widget ), true ), $panels_data['widgets'][ $key ] )
+			) {
+				throw new SiteOrigin_Panels_Layout_Update_Aborted(
+					new WP_Error(
+						'siteorigin_panels_layout_update_needs_unfiltered_html',
+						is_multisite()
+							? __( "The layout wasn't saved because it has an embed or HTML your account can't save. Ask a Super Admin for the multisite network to make the change.", 'siteorigin-panels' )
+							: __( "The layout wasn't saved because it has an embed or HTML your account can't save. Ask a user who can save HTML on this site to make the change.", 'siteorigin-panels' ),
+						array( 'status' => 403 )
+					)
+				);
+			}
+		}
+	}
+
+	/**
+	 * One pass of what the post update does to this block's panelsData.
+	 *
+	 * Serializes the block alone, applies the two filters sanitize_post()
+	 * applies to `post_content` in the 'db' context (`pre_post_content` and
+	 * `content_save_pre`), parses it back, then applies the same `&amp;`
+	 * repair validate_post_data() applies, under the same condition. The
+	 * serialize and parse round trip also turns any object into an array, as
+	 * storage does.
+	 *
+	 * @param array $panels_data panelsData to pass through the save filters.
+	 *
+	 * @return array|null The resulting panelsData, or null if the block did not survive.
+	 */
+	private function simulate_post_save( $panels_data ) {
+		$content = wp_slash(
+			serialize_block(
+				array(
+					'blockName'    => self::BLOCK_NAME,
+					'attrs'        => array( 'panelsData' => $panels_data ),
+					'innerBlocks'  => array(),
+					'innerHTML'    => '',
+					'innerContent' => array(),
+				)
+			)
+		);
+
+		$content = apply_filters( 'pre_post_content', $content );
+		$content = apply_filters( 'content_save_pre', $content );
+
+		$result = null;
+		foreach ( parse_blocks( wp_unslash( $content ) ) as $block ) {
+			if ( ! empty( $block['blockName'] ) && $block['blockName'] === self::BLOCK_NAME ) {
+				if ( isset( $block['attrs']['panelsData'] ) && is_array( $block['attrs']['panelsData'] ) ) {
+					$result = $block['attrs']['panelsData'];
+				}
+				break;
+			}
+		}
+
+		if ( $result !== null && ! current_user_can( 'unfiltered_html' ) ) {
+			$result = $this->repair_core_kses_ampersands( $result );
+		}
+
+		return $result;
+	}
+
 	// Remove Blocks to prevent potential issues.
 	private function remove_block_comments( $content ) {
 		return preg_replace( '/<!-- \/?(wp:.*?)-->/s', '', $content );
 	}
 
-	private function sanitize_panels_data( $panels_data ) {
+	/**
+	 * Sanitize a Layout Block layout for storage.
+	 *
+	 * @param array $panels_data The layout.
+	 * @param array $restored    Key => widget kept from storage. These skip
+	 *                           process_raw_widgets(); every other widget is
+	 *                           processed and written back at its own key.
+	 */
+	private function sanitize_panels_data( $panels_data, $restored = array() ) {
 		if ( ! is_array( $panels_data ) ) {
 			return $panels_data;
 		}
@@ -335,7 +574,17 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 		// re-save and never persist into stored panels_data.
 		unset( $panels_data['sanitize_signature'] );
 
-		$panels_data['widgets'] = SiteOrigin_Panels_Admin::single()->process_raw_widgets( $panels_data['widgets'], false, true );
+		if ( ! empty( $restored ) && is_array( $panels_data['widgets'] ) ) {
+			$processed = SiteOrigin_Panels_Admin::single()->process_raw_widgets( array_diff_key( $panels_data['widgets'], $restored ), false, true );
+			foreach ( $processed as $key => $widget ) {
+				$panels_data['widgets'][ $key ] = $widget;
+			}
+			foreach ( $restored as $key => $widget ) {
+				$panels_data['widgets'][ $key ] = $widget;
+			}
+		} else {
+			$panels_data['widgets'] = SiteOrigin_Panels_Admin::single()->process_raw_widgets( $panels_data['widgets'], false, true );
+		}
 		$panels_data = SiteOrigin_Panels_Styles_Admin::single()->sanitize_all( $panels_data );
 
 		return $panels_data;
@@ -485,6 +734,11 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 	 * WP_Widget::update_callback() already runs stripslashes_deep() on the
 	 * instance before the option write, so this handler receives unslashed data.
 	 *
+	 * For a user without `unfiltered_html`, WP_Widget_Block::update() has
+	 * already wp_kses_post()'d the block content; the `&` → `&amp;` artifact
+	 * that leaves in tag-free panelsData strings is undone first (#1377, see
+	 * repair_core_kses_ampersands()).
+	 *
 	 * @param array $value Proposed new `widget_block` option value (numeric
 	 *                     widget-instance keys plus '_multiwidget').
 	 * @return array The (possibly modified) value to actually persist.
@@ -495,6 +749,8 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 			// "invent structure that isn't there."
 			return $value;
 		}
+
+		$repair_ampersands = null;
 
 		foreach ( $value as $number => &$instance ) {
 			if ( $number === '_multiwidget' ) {
@@ -516,7 +772,18 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 				continue;
 			}
 
+			// Core kses provenance: WP_Widget_Block::update() ran wp_kses_post()
+			// over this block content for a user without unfiltered_html,
+			// turning every bare & into &amp; (see repair_core_kses_ampersands()).
+			// Same condition, so the repair applies exactly when core's kses did.
+			if ( null === $repair_ampersands ) {
+				$repair_ampersands = ! current_user_can( 'unfiltered_html' );
+			}
+
 			foreach ( $blocks as &$block ) {
+				if ( $repair_ampersands ) {
+					$block = $this->repair_core_kses_ampersands_in_blocks( $block );
+				}
 				$block = $this->sanitize_blocks( $block );
 			}
 			unset( $block );
@@ -537,6 +804,11 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 	 * already sanitized earlier this request (e.g. by the rest_pre_insert_*
 	 * hook), so the widget update() runs once per block per request. An
 	 * origin-untrusted write always sanitizes regardless of the memo.
+	 *
+	 * For a user without `unfiltered_html`, core's `content_save_pre` kses has
+	 * already run on this content; the `&` → `&amp;` artifact it leaves in
+	 * tag-free panelsData strings is undone before the memo check (#1377, see
+	 * repair_core_kses_ampersands()).
 	 *
 	 * @param array $data Slashed, processed post data about to be inserted/updated.
 	 * @return array The (possibly modified) $data to actually persist.
@@ -587,7 +859,21 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 			return $data;
 		}
 
+		// Core kses provenance: for a user without unfiltered_html, core's
+		// content_save_pre filter (wp_filter_post_kses, via kses_init_filters)
+		// has ALREADY run on this post_content before wp_insert_post_data
+		// fires, and its wp_pre_kses_block_attributes() pass turned every bare
+		// & in every panelsData string into &amp;. Undo that one artifact
+		// under the same condition core applied it (see
+		// repair_core_kses_ampersands()). This must run BEFORE
+		// sanitize_blocks() so the same-request memo in sanitize_block() sees
+		// the REST-stage output again and the widget update() is not re-run.
+		$repair_ampersands = ! current_user_can( 'unfiltered_html' );
+
 		foreach ( $blocks as &$block ) {
+			if ( $repair_ampersands ) {
+				$block = $this->repair_core_kses_ampersands_in_blocks( $block );
+			}
 			$block = $this->sanitize_blocks( $block );
 		}
 		unset( $block );
@@ -595,6 +881,113 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 		$data['post_content'] = wp_slash( serialize_blocks( $blocks ) );
 
 		return $data;
+	}
+
+	/**
+	 * Walk a parsed block tree and apply repair_core_kses_ampersands() to the
+	 * panelsData of every Layout Block found, at any depth (a Layout Block
+	 * nested inside a Group or Column block is kses'd by core just the same).
+	 *
+	 * @param array $block A parsed block (parse_blocks() shape).
+	 * @return array The block tree with every Layout Block's panelsData repaired.
+	 */
+	private function repair_core_kses_ampersands_in_blocks( $block ) {
+		if (
+			! empty( $block['blockName'] ) &&
+			$block['blockName'] === 'siteorigin-panels/layout-block' &&
+			! empty( $block['attrs']['panelsData'] ) &&
+			is_array( $block['attrs']['panelsData'] )
+		) {
+			$block['attrs']['panelsData'] = $this->repair_core_kses_ampersands( $block['attrs']['panelsData'] );
+		}
+
+		if ( ! empty( $block['innerBlocks'] ) ) {
+			foreach ( $block['innerBlocks'] as $i => $inner ) {
+				$block['innerBlocks'][ $i ] = $this->repair_core_kses_ampersands_in_blocks( $inner );
+			}
+		}
+
+		return $block;
+	}
+
+	/**
+	 * Undo the one reversible artifact WordPress core's kses leaves in a Layout
+	 * Block saved by a user without `unfiltered_html`: `&` rewritten to `&amp;`
+	 * in strings that carry no markup (#1377).
+	 *
+	 * The mechanism: for those users core registers wp_filter_post_kses() on
+	 * `content_save_pre` (kses_init_filters()), and its `pre_kses` hook
+	 * wp_pre_kses_block_attributes() → filter_block_kses_value() runs wp_kses()
+	 * over EVERY string attribute of every block, panelsData leaves included.
+	 * wp_kses() normalises a bare `&` to `&amp;`. Block widget areas hit the
+	 * same thing through WP_Widget_Block::update(), which wp_kses_post()s the
+	 * block content for those users. Neither path offers a per-block bypass.
+	 * A Widgets Bundle `posts` field stores a query string
+	 * (`post_type=post&tax_query=category:jobs`) and reads it back with
+	 * wp_parse_args(), which then sees the key `amp;tax_query` and drops the
+	 * filter. The kses floor in SiteOrigin_Panels_Admin::kses_deep() no longer
+	 * does this (Steps 1–3 of #1377); core still does.
+	 *
+	 * The repair, applied to every string leaf under panelsData['widgets']:
+	 * if the string contains NO `<` and NO `>`, replace `&amp;` with `&`.
+	 * A tag-free string cannot become markup by decoding `&amp;` (the result
+	 * still has no `<` or `>`, so `&amp;lt;script&amp;gt;` decodes to
+	 * `&lt;script&gt;`, which is still text). Strings with a `<` or `>` are
+	 * left exactly as core produced them.
+	 *
+	 * Provenance rule: call this ONLY where core kses has provably run —
+	 * validate_post_data() (after `content_save_pre`) and
+	 * validate_widget_block_option() (after WP_Widget_Block::update()) — and
+	 * only when `! current_user_can( 'unfiltered_html' )`, the exact condition
+	 * under which core applied it. NOT in server_side_validation() (core has not
+	 * run yet) and NOT keyed on $force_kses_floor (an AI write under an admin
+	 * credential forces the floor without core kses). A capable user's
+	 * intentional `&amp;` is never touched.
+	 *
+	 * This restores only that one artifact, not the original string: core's
+	 * NUL removal, numeric-entity canonicalisation and
+	 * convert_invalid_entities() stay irreversible. Accepted lossy
+	 * consequence: a user without `unfiltered_html` cannot store a literal
+	 * `&amp;` in a tag-free field; it becomes `&`, which is what it renders as.
+	 *
+	 * @param array $panels_data A Layout Block's panelsData.
+	 * @return array The panelsData with `&amp;` → `&` in tag-free widget strings.
+	 */
+	private function repair_core_kses_ampersands( $panels_data ) {
+		if ( ! is_array( $panels_data ) || empty( $panels_data['widgets'] ) || ! is_array( $panels_data['widgets'] ) ) {
+			return $panels_data;
+		}
+
+		$panels_data['widgets'] = $this->repair_core_kses_ampersands_deep( $panels_data['widgets'] );
+
+		return $panels_data;
+	}
+
+	/**
+	 * Recursive leaf worker for repair_core_kses_ampersands(). Non-string leaves
+	 * are returned as-is.
+	 *
+	 * @param mixed $value A widget instance subtree or leaf.
+	 * @return mixed
+	 */
+	private function repair_core_kses_ampersands_deep( $value ) {
+		if ( is_array( $value ) ) {
+			foreach ( $value as $key => $item ) {
+				$value[ $key ] = $this->repair_core_kses_ampersands_deep( $item );
+			}
+
+			return $value;
+		}
+
+		if (
+			is_string( $value ) &&
+			strpos( $value, '<' ) === false &&
+			strpos( $value, '>' ) === false
+		) {
+			return str_replace( '&amp;', '&', $value );
+		}
+
+		return $value;
 	}
 
 	public function sanitize_blocks( $block ) {
@@ -727,6 +1120,72 @@ class SiteOrigin_Panels_Compat_Layout_Block {
 			$block = $this->sanitize_block( $block );
 		} finally {
 			$this->force_kses_floor = $previous;
+		}
+
+		return $block;
+	}
+
+	/**
+	 * Sanitize the target Layout Block of a layout-update ability write.
+	 *
+	 * Entry point for the `siteorigin-panels/layout-update` ability only. Runs
+	 * the same chokepoint as sanitize_block_untrusted(), with the kses floor
+	 * forced, and marks this block's save so that the save branch settles the
+	 * stored form, checks it with
+	 * SiteOrigin_Panels_Admin::validate_layout_structure(), and then fires the
+	 * `siteorigin_panels_layout_update_pre_write` hook once, before the block's
+	 * render. A stored form the builder cannot load stops the write with the
+	 * code `siteorigin_panels_layout_update_unresolved_reference`; the hook
+	 * does not fire and nothing is rendered. If the block has no layout data,
+	 * nothing is sanitized, checked or rendered, and the hook still fires once
+	 * with an empty layout.
+	 *
+	 * Widgets that equal a widget of $stored keep their stored value; every
+	 * other widget is floored. A layout holding a cycle stops the write with
+	 * the code `siteorigin_panels_layout_update_unsupported_value`.
+	 *
+	 * @param array      $block       A parsed Layout Block (parse_blocks() shape).
+	 * @param int        $post_id     The post being written.
+	 * @param int        $block_index 0-based Layout Block index, as in layout-get.
+	 * @param array|null $stored      The block's stored panelsData, as parsed from post_content.
+	 * @param array      $object_keys Widget keys that arrived as objects; they are never kept.
+	 *
+	 * @throws SiteOrigin_Panels_Layout_Update_Aborted When the hook stops the write, the stored form does not settle,
+	 *                                                 the builder cannot load the stored form, or the layout holds
+	 *                                                 a value that cannot be saved.
+	 *
+	 * @return array The block with sanitized, floored panelsData.
+	 */
+	public function sanitize_block_for_layout_update( $block, $post_id, $block_index, $stored = null, $object_keys = array() ) {
+		if ( isset( $block['attrs']['panelsData'] ) && is_array( $block['attrs']['panelsData'] ) ) {
+			SiteOrigin_Panels_Layout_Update_Unchanged::assert_walkable( $block['attrs']['panelsData'] );
+			SiteOrigin_Panels_Layout_Update_Pre_Write::assert_supported_values( $block['attrs']['panelsData'] );
+		}
+
+		$previous = $this->layout_update_pre_write;
+		$this->layout_update_pre_write = array(
+			'post_id'     => (int) $post_id,
+			'block_index' => (int) $block_index,
+			'stored'      => is_array( $stored ) ? $stored : null,
+			'object_keys' => is_array( $object_keys ) ? $object_keys : array(),
+		);
+
+		try {
+			$block = $this->sanitize_block_untrusted( $block );
+			$fired = ( null === $this->layout_update_pre_write );
+		} finally {
+			$this->layout_update_pre_write = $previous;
+		}
+
+		if ( ! $fired ) {
+			// sanitize_block() returned early: the block has no layout data,
+			// so nothing was sanitized or rendered. Fire the hook here.
+			SiteOrigin_Panels_Layout_Update_Pre_Write::run(
+				( isset( $block['attrs']['panelsData'] ) && is_array( $block['attrs']['panelsData'] ) ) ? $block['attrs']['panelsData'] : array(),
+				$post_id,
+				'block',
+				(int) $block_index
+			);
 		}
 
 		return $block;
