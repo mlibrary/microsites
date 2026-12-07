@@ -1,7 +1,7 @@
 ---
 services:
   db:
-    image: mariadb:13.0@sha256:f1bba652ba57bea3099ca2fe1af692af537c27d96e0bcde39dce29e2ba1ec4f3
+    image: mariadb:13.1@sha256:396c449ce655b679f6abca2ecbcf7c2dfe1df233b3f22d83f2db17d5fcd1006c
     volumes:
     - db_data:/var/lib/mysql
     env_file:
