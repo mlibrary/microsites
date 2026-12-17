@@ -1535,7 +1535,7 @@ msgstr ""
 msgid "Error message to display if this field is missing."
 msgstr ""
 
-#: widgets/contact/contact.php:262, widgets/contact/contact.php:1736
+#: widgets/contact/contact.php:262, widgets/contact/contact.php:1773
 msgid "Required field"
 msgstr ""
 
@@ -1883,76 +1883,76 @@ msgstr ""
 msgid "After submission, scroll the user to the top of the contact form."
 msgstr ""
 
-#: widgets/contact/contact.php:1748
+#: widgets/contact/contact.php:1785
 msgid "Invalid email address."
 msgstr ""
 
-#: widgets/contact/contact.php:1774
+#: widgets/contact/contact.php:1811
 msgid "Invalid phone number. It should contain at least three digits."
 msgstr ""
 
-#: widgets/contact/contact.php:1785
+#: widgets/contact/contact.php:1822
 msgid "Invalid number."
 msgstr ""
 
-#: widgets/contact/contact.php:1836
+#: widgets/contact/contact.php:1873
 msgid "Contact Form"
 msgstr ""
 
-#: widgets/contact/contact.php:1871
+#: widgets/contact/contact.php:1908
 msgid "Error sending email, please try again later."
 msgstr ""
 
-#: widgets/contact/contact.php:1898
+#: widgets/contact/contact.php:1935
 msgid "A valid email is required"
 msgstr ""
 
-#: widgets/contact/contact.php:1900
+#: widgets/contact/contact.php:1937
 msgid "The email address is invalid"
 msgstr ""
 
-#: widgets/contact/contact.php:1904
+#: widgets/contact/contact.php:1941
 msgid "Missing subject"
 msgstr ""
 
-#: widgets/contact/contact.php:1934
+#: widgets/contact/contact.php:1971
 msgid "Error validating your Captcha response."
 msgstr ""
 
-#: widgets/contact/contact.php:1969
+#: widgets/contact/contact.php:2006
 msgid "Unfortunately our system identified your message as spam."
 msgstr ""
 
-#: widgets/contact/contact.php:1976
+#: widgets/contact/contact.php:2013
 msgid "Error validating your Captcha response. Really Simple CAPTCHA missing."
 msgstr ""
 
-#: widgets/contact/contact.php:1986
+#: widgets/contact/contact.php:2023
 msgid "Error validating your Captcha response. Please try again."
 msgstr ""
 
-#: widgets/contact/contact.php:1996, widgets/contact/contact.php:2004
+#: widgets/contact/contact.php:2033, widgets/contact/contact.php:2041
 msgid "Unfortunately, our system identified your message as spam."
 msgstr ""
 
-#: widgets/contact/contact.php:2051
+#: widgets/contact/contact.php:2088
 msgctxt "The name of who sent this email"
 msgid "From"
 msgstr ""
 
-#: widgets/contact/contact.php:2098
+#: widgets/contact/contact.php:2135
 msgid "%s Contact Form"
 msgstr ""
 
-#: widgets/contact/contact.php:2219
+#: widgets/contact/contact.php:2256
 msgid "Add a form autoresponder and additional fields, including a date and time picker with %sSiteOrigin Premium%s"
 msgstr ""
 
-#: widgets/contact/contact.php:2223
+#: widgets/contact/contact.php:2260
 msgid "Keep a searchable record of every message sent through your contact forms, with CSV export, using %sSiteOrigin Premium%s"
 msgstr ""
 
-#: widgets/contact/contact.php:2227
+#: widgets/contact/contact.php:2264
 msgid "Add Cloudflare Turnstile spam protection to your contact forms with %sSiteOrigin Premium%s"
 msgstr ""
 

@@ -3,8 +3,8 @@ Tags: widgets, blocks, contact form, blog, slider
 Requires at least: 6.6
 Tested up to: 7.1
 Requires PHP: 7.0.0
-Stable tag: 1.77.0
-Build time: 2026-11-23T19:34:23+00:00
+Stable tag: 1.77.1
+Build time: 2026-12-10T11:07:14+02:00
 License: GPLv3 or later
 Contributors: gpriday, braam-genis, alexgso
 Donate link: https://siteorigin.com/downloads/premium/
@@ -108,6 +108,10 @@ SiteOrigin Premium includes access to our professional email support service, pe
 The Widgets Bundle global interface is available at Plugins > SiteOrigin Widgets. Widgets can be enabled or disabled as needed. If a widget offers global settings, you can access those via the Settings button next to each applicable widget.
 
 == Changelog ==
+
+= 1.77.1 - 10 December 2026 =
+* Contact Form: Strengthened how submitted text is shown again after an error, so square brackets appear as typed.
+* Post Selector: Strengthened the check on date and meta query relations.
 
 = 1.77.0 - 23 November 2026 =
 * Customizer: Added support for the SiteOrigin Widget Block in Customizer widget areas, with editing, preview and save, and kept each widget's generated stylesheet and plain title through an edit.
